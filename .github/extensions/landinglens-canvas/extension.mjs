@@ -1084,52 +1084,75 @@ function runAlzAssessorReviewValidate(outputPath, scope) {
     process.platform === "win32"
       ? path.join(process.cwd(), ".venv", "Scripts", "alz-assessor.exe")
       : path.join(process.cwd(), ".venv", "bin", "alz-assessor");
-  const candidates = [];
-  if (fs.existsSync(venvBinary)) {
-    candidates.push(venvBinary);
+  if (!fs.existsSync(venvBinary)) {
+    return {
+      method: "schema_check_only",
+      cli_available: false,
+      valid: true,
+      ready_to_apply: null,
+      warning: "Workspace .venv alz-assessor CLI not found; validated via strict schema construction.",
+    };
   }
-  candidates.push("alz-assessor");
 
-  for (const bin of candidates) {
-    try {
-      const stdout = execFileSync(bin, ["review", "validate", outputPath, "--scope", scope], {
-        encoding: "utf8",
-        timeout: 15_000,
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      const parsed = JSON.parse(stdout);
+  let realBin;
+  try {
+    const workspaceRoot = fs.realpathSync(process.cwd());
+    realBin = fs.realpathSync(venvBinary);
+    if (!isSubpath(workspaceRoot, realBin)) {
       return {
-        method: "alz-assessor review validate",
-        cli_available: true,
+        method: "schema_check_only",
+        cli_available: false,
         valid: true,
-        ready_to_apply: Boolean(parsed.ready_to_apply),
-        records: Array.isArray(parsed.records) ? parsed.records : [],
-        warning: typeof parsed.warning === "string" ? parsed.warning : null,
-      };
-    } catch (err) {
-      if (err && err.code === "ENOENT") {
-        continue;
-      }
-      const stderr = typeof err?.stderr === "string" ? err.stderr.trim() : "";
-      const stdout = typeof err?.stdout === "string" ? err.stdout.trim() : "";
-      return {
-        method: "alz-assessor review validate",
-        cli_available: true,
-        valid: false,
-        ready_to_apply: false,
-        error: stderr || stdout || (err instanceof Error ? err.message : "Validation failed"),
+        ready_to_apply: null,
+        warning: "Workspace .venv alz-assessor CLI resolves outside workspace; skipped execution.",
       };
     }
+  } catch {
+    return {
+      method: "schema_check_only",
+      cli_available: false,
+      valid: true,
+      ready_to_apply: null,
+      warning: "Workspace .venv alz-assessor CLI could not be resolved; validated via strict schema construction.",
+    };
   }
 
-  return {
-    method: "schema_check_only",
-    cli_available: false,
-    valid: true,
-    ready_to_apply: null,
-    warning: "alz-assessor CLI not found; validated via strict schema construction.",
-  };
+  try {
+    const stdout = execFileSync(realBin, ["review", "validate", outputPath, "--scope", scope], {
+      encoding: "utf8",
+      timeout: 15_000,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const parsed = JSON.parse(stdout);
+    return {
+      method: "alz-assessor review validate",
+      cli_available: true,
+      valid: true,
+      ready_to_apply: Boolean(parsed.ready_to_apply),
+      records: Array.isArray(parsed.records) ? parsed.records : [],
+      warning: typeof parsed.warning === "string" ? parsed.warning : null,
+    };
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      return {
+        method: "schema_check_only",
+        cli_available: false,
+        valid: true,
+        ready_to_apply: null,
+        warning: "Workspace .venv alz-assessor CLI not found; validated via strict schema construction.",
+      };
+    }
+    const stderr = typeof err?.stderr === "string" ? err.stderr.trim() : "";
+    const stdout = typeof err?.stdout === "string" ? err.stdout.trim() : "";
+    return {
+      method: "alz-assessor review validate",
+      cli_available: true,
+      valid: false,
+      ready_to_apply: false,
+      error: stderr || stdout || (err instanceof Error ? err.message : "Validation failed"),
+    };
+  }
 }
 
 export async function handleExportDecisions(ctx, sessionOverride) {

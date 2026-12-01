@@ -96,6 +96,42 @@ def dry_run_smoke(
     }
 
 
+_SENSITIVE_KEY_MARKERS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "connectionstring",
+    "connection_string",
+    "apikey",
+    "api_key",
+    "accesskey",
+    "access_key",
+    "sharedkey",
+    "shared_key",
+    "privatekey",
+    "private_key",
+    "authorization",
+    "credential",
+)
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lowered = key.lower().replace("-", "")
+    return any(marker in lowered for marker in _SENSITIVE_KEY_MARKERS)
+
+
+def _redact_sensitive(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            k: "[REDACTED]" if isinstance(k, str) and _is_sensitive_key(k) else _redact_sensitive(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_sensitive(item) for item in value]
+    return value
+
+
 def live_collect_smoke(
     *,
     subscription: str,
@@ -174,17 +210,25 @@ def live_collect_smoke(
     output_dir.mkdir(parents=True, exist_ok=False)
     evidence_path = output_dir / "evidence.json"
     assessment_path = output_dir / "assessment.json"
-    evidence_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
-    assessment_path.write_text(json.dumps(assessment, indent=2) + "\n", encoding="utf-8")
+    redacted_evidence = _redact_sensitive(evidence)
+    redacted_assessment = _redact_sensitive(assessment)
+    evidence_path.write_text(json.dumps(redacted_evidence, indent=2) + "\n", encoding="utf-8")
+    assessment_path.write_text(json.dumps(redacted_assessment, indent=2) + "\n", encoding="utf-8")
 
     query_artifacts: list[dict[str, Any]] = []
-    query_signal_count = len((assessment.get("query_signals") or {}).get("records", []))
+    query_signal_count = len((redacted_assessment.get("query_signals") or {}).get("records", []))
     for guid, q_evidence, q_assessment in query_runs:
+        redacted_q_evidence = _redact_sensitive(q_evidence)
+        redacted_q_assessment = _redact_sensitive(q_assessment)
         q_evidence_path = output_dir / f"query-{guid}-evidence.json"
         q_assessment_path = output_dir / f"query-{guid}-assessment.json"
-        q_evidence_path.write_text(json.dumps(q_evidence, indent=2) + "\n", encoding="utf-8")
-        q_assessment_path.write_text(json.dumps(q_assessment, indent=2) + "\n", encoding="utf-8")
-        records = (q_assessment.get("query_signals") or {}).get("records", [])
+        q_evidence_path.write_text(
+            json.dumps(redacted_q_evidence, indent=2) + "\n", encoding="utf-8"
+        )
+        q_assessment_path.write_text(
+            json.dumps(redacted_q_assessment, indent=2) + "\n", encoding="utf-8"
+        )
+        records = (redacted_q_assessment.get("query_signals") or {}).get("records", [])
         query_signal_count += len(records)
         query_artifacts.append(
             {
@@ -192,7 +236,7 @@ def live_collect_smoke(
                 "evidence": str(q_evidence_path),
                 "assessment": str(q_assessment_path),
                 "records": len(records),
-                "diagnostics": len(q_evidence.get("diagnostics", [])),
+                "diagnostics": len(redacted_q_evidence.get("diagnostics", [])),
             }
         )
 

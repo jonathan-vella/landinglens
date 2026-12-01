@@ -248,6 +248,28 @@ class LiveCollectSmokeTests(unittest.TestCase):
                 self.assertIn("no login attempted", err)
                 self.assertFalse(target.exists())
 
+    def test_redact_sensitive_masks_secret_keys_and_preserves_structure(self):
+        payload = {
+            "scope": SCOPE,
+            "nested": [
+                {
+                    "supportsHttpsTrafficOnly": True,
+                    "accessKeys": "super-secret-value",
+                    "clientSecret": "another-secret",
+                    "connectionString": "AccountKey=abc",
+                    "keySource": "Microsoft.Storage",
+                }
+            ],
+        }
+        redacted = SMOKE._redact_sensitive(payload)
+        self.assertEqual(redacted["scope"], SCOPE)
+        item = redacted["nested"][0]
+        self.assertTrue(item["supportsHttpsTrafficOnly"])
+        self.assertEqual(item["keySource"], "Microsoft.Storage")
+        self.assertEqual(item["accessKeys"], "[REDACTED]")
+        self.assertEqual(item["clientSecret"], "[REDACTED]")
+        self.assertEqual(item["connectionString"], "[REDACTED]")
+
     def test_invalid_subscription_and_unapproved_query_guid_rejected(self):
         for bad_sub in ("not-a-uuid", SUB + "/resourceGroups/rg-sneak", ""):
             code, out, err = run_cli(["--subscription", bad_sub, "--dry-run"])
