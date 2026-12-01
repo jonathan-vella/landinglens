@@ -121,21 +121,67 @@ alz-assessor assess estate.evidence.json --input evidence --evidence-tiers --out
 Composition requires compatible modes and scope relationships; unrelated
 subscriptions are not automatically one estate. Conflicts and unsupported
 relationships remain explicit. Preserve the normalized evidence files if you
-need review, composition or replay; an assessment report is not a replacement.
+need review, composition, replay, or Mermaid diagrams in `alz-doc`; an
+assessment report is not a replacement.
 
-Saved policy and scanner exports can provide Signals:
+### Enrich with policy, scanners, and queries
+
+Use `scanner wrap` to convert raw **PSRule for Azure** JSON, **SARIF 2.1.0**
+(such as Checkov or PSRule SARIF), or **Defender for Cloud** JSON exports into
+validated `scanner-export` 1.0 bundles without hand-crafting JSON wrappers:
+
+```powershell
+alz-assessor scanner wrap psrule-results.json --scanner-format psrule --scope /subscriptions/00000000-0000-0000-0000-000000000001 --mode planned --evaluated-at 2026-11-04T00:00:00Z --output scanner-export.json
+alz-assessor scanner wrap checkov.sarif --scanner-format sarif --scope /subscriptions/00000000-0000-0000-0000-000000000001 --mode planned --evaluated-at 2026-11-04T00:00:00Z --output checkov-export.json
+alz-assessor scanner wrap defender-assessments.json --scanner-format defender --scope /subscriptions/00000000-0000-0000-0000-000000000001 --mode observed --evaluated-at 2026-11-04T00:00:00Z --output defender-export.json
+```
+
+Then attach policy and wrapped scanner exports during assessment (requires
+`--evidence-tiers`):
 
 ```powershell
 alz-assessor assess observed.evidence.json --input evidence --evidence-tiers --policy-evidence policy-export.json --scanner-evidence scanner-export.json --output enriched.assessment.json
 ```
 
-`scanner-export.json` must be the documented **scanner-export wrapper**, with
-provenance, mode, scope and explicit result-to-resource bindings; raw SARIF or
-PSRule output alone is not accepted. The policy export also has a specific
-wrapper and scope. See the [scanner](contracts.md#saved-scanner-evidence) and
-[policy](contracts.md#policy-export-and-signals) contracts. Scanner and Policy
-Signals are not automated passes. Only explicitly allowlisted queries can be
-collected separately; see [query evidence](contracts.md#allowlisted-query-evidence).
+Scanner and Policy Signals provide review context and are never automated
+passes. See the [scanner](contracts.md#saved-scanner-evidence),
+[policy](contracts.md#policy-export-and-signals), and
+[query evidence](contracts.md#allowlisted-query-evidence) contracts.
+
+For optional opt-in **extended deterministic rules** (7 additional
+configuration checks on Storage TLS/redundancy, Key Vault RBAC/public network
+access, Firewall Policy SKU, Azure Firewall zones, and Virtual Hub routing
+preference), add `--extended-rules` to `assess`:
+
+```powershell
+alz-assessor assess estate.evidence.json --input evidence --evidence-tiers --extended-rules --output estate.assessment.json
+```
+
+For optional read-only Resource Graph Signal queries, use
+`collect --query-guid <GUID> --subscription <UUID>` (add
+`--query-profile extended` to opt into the expanded 6-query allowlist). To test
+live collection prerequisites safely before calling Azure, run:
+
+```powershell
+python tools\live_collect_smoke.py --subscription 00000000-0000-0000-0000-000000000001 --dry-run
+```
+
+### Other Azure/review-checklists catalogs
+
+LandingLens defaults to the packaged 255-control ALZ catalog. To assess against
+another `Azure/review-checklists` JSON file (for example Security, AKS, or AI
+Landing Zones), pass `--checklist`:
+
+```powershell
+alz-assessor assess estate.evidence.json --input evidence --checklist path\to\aks_checklist.en.json --evidence-tiers --output aks.assessment.json
+```
+
+You can also pre-convert a raw `Azure/review-checklists` JSON file into a
+validated LandingLens catalog file with `tools\import_review_checklist.py`:
+
+```powershell
+python tools\import_review_checklist.py path\to\aks_checklist.en.json --output aks-catalog.json
+```
 
 ### Compare planned and observed
 
@@ -169,38 +215,53 @@ For file-based review, `review prepare` creates a blank scoped template;
 `review validate` checks the completed record, and `assess --manual` or
 `--exceptions` imports it. `interview inspect`, `interview prepare` and
 `interview apply` support multi-control questions. Review migration across
-catalogs is available with `review migrate`. See
-[review contracts](contracts.md#review-workspace-version-10) and the
+catalogs is available with `review migrate`.
+
+If your team already filled out an official `Azure/review-checklists` Excel
+(`.xlsx`) or JSON workbook, import answered rows directly into a validated
+LandingLens manual review file:
+
+```powershell
+alz-assessor review import-checklist alz-checklist.xlsx --scope /subscriptions/00000000-0000-0000-0000-000000000001 --reviewer "architect@contoso.com" --valid-from 2026-11-04T00:00:00Z --valid-until 2027-05-04T00:00:00Z --output manual-reviews.json
+alz-assessor review validate manual-reviews.json --scope /subscriptions/00000000-0000-0000-0000-000000000001
+alz-assessor assess estate.evidence.json --input evidence --evidence-tiers --manual manual-reviews.json --output reviewed.assessment.json
+```
+
+Blank and `Not verified` rows are skipped so unanswered checklist items remain
+open. See [review contracts](contracts.md#review-workspace-version-10) and the
 [technical reference](technical-reference.md#identity-manual-evidence-and-optional-plans).
 
 ## Render and explore
 
-Render a saved assessment in the format you need:
+Pick the output format that fits your audience:
+
+| Format | Flag | Best for |
+|---|---|---|
+| ALZ Design Doc | `--format alz-doc` | Living 8-design-area Markdown HLD/LLD with Mermaid architecture diagrams (pass `--evidence` for diagrams) |
+| Official checklist Excel | `--format checklist-xlsx` | Round-tripping with `Azure/review-checklists` spreadsheets (requires new `--output`) |
+| Official checklist JSON | `--format checklist-json` | Automation/tools consuming the `Azure/review-checklists` JSON schema |
+| HTML report | `--format html` | Self-contained browser report for sharing (`--minimize` recommended) |
+| Tracker CSV / Excel | `--format csv` / `--format xlsx` | Flat per-target review tracking (XLSX requires new `--output`) |
+| CI / PR checks | `--format sarif` / `--format pr-summary` | Advisory pull-request summaries and SARIF uploads |
+| Machine-readable | `--format json` / `--format markdown` | Downstream scripts and plain Markdown tables |
 
 ```powershell
+alz-assessor render estate.assessment.json --format alz-doc --evidence estate.evidence.json --output alz-design.md
+alz-assessor render estate.assessment.json --format checklist-xlsx --output alz-checklist.xlsx
+alz-assessor render estate.assessment.json --format checklist-json --output alz-checklist.json
 alz-assessor render estate.assessment.json --format html --minimize --output report.html
 alz-assessor render estate.assessment.json --format markdown --output report.md
-alz-assessor render estate.assessment.json --format alz-doc --evidence estate.evidence.json --output alz-design.md
 alz-assessor render estate.assessment.json --format json --output report.json
 alz-assessor render estate.assessment.json --format csv --minimize --output tracker.csv
 alz-assessor render estate.assessment.json --format xlsx --minimize --output tracker.xlsx
-alz-assessor render estate.assessment.json --format checklist-xlsx --output alz-checklist.xlsx
-alz-assessor render estate.assessment.json --format checklist-json --output alz-checklist.json
 ```
 
-XLSX and `checklist-xlsx` require a new output file. `alz-doc` synthesizes an
-eight-design-area ALZ design document with deterministic Mermaid diagrams when
-normalized `--evidence` is supplied. `checklist-xlsx` and `checklist-json`
-export in the `Azure/review-checklists` schema, and `review import-checklist`
-imports answered checklist rows back into validated LandingLens review files.
-Use `scanner wrap` to convert raw PSRule for Azure, SARIF (Checkov), or
-Defender for Cloud exports into validated `scanner-export` bundles. Use
-`assess --extended-rules` for additional deterministic configuration predicates,
-`assess --checklist <path>` for other `Azure/review-checklists` JSON catalogs,
-and `collect --query-profile extended` for the expanded allowlisted ARG Signal
-queries. SARIF and `pr-summary` are also available for advisory CI; the
-[example workflow](examples/advisory-pr-workflow.yml) does not grant repository
-or code-scanning permissions.
+XLSX and `checklist-xlsx` require a new output file so existing workbooks are
+never overwritten. In `checklist-xlsx` and `checklist-json`, only verified
+automated passes or explicit recorded passes map to `Verified`; Signals and
+unknowns stay `Not verified`. For advisory CI, see the
+[example workflow](examples/advisory-pr-workflow.yml) (it grants no repository
+or code-scanning permissions).
 
 ### Portable report canvas
 
@@ -221,12 +282,18 @@ only for demonstration inputs.
 ### Native Copilot canvas
 
 In the GitHub Copilot App, open the repository's **LandingLens ALZ Workspace**
-canvas and ask Copilot to load a saved assessment by path. The canvas can
-filter findings, select a control, inspect collected facts and signals via
-`get_control_context`, stage drafts with `stage_decision`, and export validated
-review files via `export_decisions` (ready for `assess --manual` or
-`--exceptions`). Opening the canvas without loading an assessment does not
-populate it.
+canvas and ask Copilot to load a saved assessment by path. The canvas can:
+
+- filter findings (`filter_findings`) and select a control (`select_control`),
+- inspect redacted facts, guidance, and signals (`get_control_context`) to help
+  draft review rationales,
+- stage draft decisions (`stage_decision`), and
+- export schema-valid `.json` review files into
+  `.github/extensions/landinglens-canvas/exports/` (`export_decisions`, with
+  explicit confirmation), ready to validate with `alz-assessor review validate`
+  and pass to `assess --manual` or `--exceptions`.
+
+Opening the canvas without loading an assessment does not populate it.
 
 ## Privacy and troubleshooting
 
