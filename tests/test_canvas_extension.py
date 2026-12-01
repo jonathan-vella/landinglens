@@ -412,14 +412,21 @@ try {
   }
   exceptionConfirmToken = m[1];
 }
-const exportedException = await actions.export_decisions.handler({
-  instanceId: "panel-1",
-  input: {
-    kind: "exception-review",
-    output_path: exceptionExportPath,
-    confirm_export: exceptionConfirmToken,
-  },
-});
+const exportedException = await (async () => {
+  process.env.LANDINGLENS_ALLOW_LOCAL_CLI_EXEC = "1";
+  try {
+    return await actions.export_decisions.handler({
+      instanceId: "panel-1",
+      input: {
+        kind: "exception-review",
+        output_path: exceptionExportPath,
+        confirm_export: exceptionConfirmToken,
+      },
+    });
+  } finally {
+    delete process.env.LANDINGLENS_ALLOW_LOCAL_CLI_EXEC;
+  }
+})();
 
 // 9. Verify POST /stage rejects invalid Origin and accepts matching Origin
 const badOriginPost = await httpRequest(`${baseOrigin}/${token}/stage`, {
@@ -558,6 +565,7 @@ class CanvasExtensionTests(unittest.TestCase):
                 "LANDINGLENS_TEST_OUTSIDE": str(outside_file),
                 "LANDINGLENS_TEST_EXTENSION": str(EXTENSION_MJS),
             }
+            env.pop("LANDINGLENS_ALLOW_LOCAL_CLI_EXEC", None)
             proc = subprocess.run(
                 ["node", "--input-type=module", "-e", NODE_HARNESS],
                 cwd=str(ROOT),
@@ -657,17 +665,30 @@ class CanvasExtensionTests(unittest.TestCase):
             self.assertIsNotNone(failing_ctx)
             self.assertGreaterEqual(len(failing_ctx["collected_facts"]), 1)
             self.assertGreaterEqual(len(failing_ctx["evidence_links"]), 1)
+            raw_sub_id = "00000000-0000-0000-0000-000000000001"
+            for field_name in ("findings", "collected_facts", "evidence_links"):
+                serialized = json.dumps(failing_ctx[field_name])
+                self.assertNotIn(raw_sub_id, serialized)
+                self.assertNotIn("/resourceGroups/rg1", serialized)
+            self.assertIn("<redacted>", json.dumps(failing_ctx["findings"]))
+            self.assertIn("<redacted>", json.dumps(failing_ctx["collected_facts"]))
 
             # Verify export_decisions produces schema-valid manual and exceptions review files
+            # Default (LANDINGLENS_ALLOW_LOCAL_CLI_EXEC unset) stays on schema_check_only
             scope = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg1"
             exported_manual = result["exportedManual"]
             self.assertTrue(exported_manual["exported"])
             self.assertEqual(exported_manual["kind"], "manual")
             self.assertEqual(exported_manual["schema_version"], "1.1")
             self.assertEqual(exported_manual["entry_count"], 1)
+            self.assertEqual(exported_manual["validation"]["method"], "schema_check_only")
             self.assertTrue(exported_manual["validation"]["valid"])
-            self.assertTrue(exported_manual["validation"]["cli_available"])
-            self.assertTrue(exported_manual["validation"]["ready_to_apply"])
+            self.assertFalse(exported_manual["validation"]["cli_available"])
+            self.assertIsNone(exported_manual["validation"]["ready_to_apply"])
+            self.assertIn(
+                "LANDINGLENS_ALLOW_LOCAL_CLI_EXEC",
+                exported_manual["validation"]["warning"],
+            )
 
             manual_file = Path(exported_manual["output_path"])
             self.assertTrue(manual_file.is_file())
@@ -676,11 +697,17 @@ class CanvasExtensionTests(unittest.TestCase):
             manual_validation = validate_reviews(manual_doc, self.catalog, scope)
             self.assertTrue(manual_validation["ready_to_apply"])
 
+            # With LANDINGLENS_ALLOW_LOCAL_CLI_EXEC=1, runs alz-assessor review validate
             exported_exception = result["exportedException"]
             self.assertTrue(exported_exception["exported"])
             self.assertEqual(exported_exception["kind"], "exceptions")
             self.assertEqual(exported_exception["schema_version"], "1.1")
             self.assertEqual(exported_exception["entry_count"], 1)
+            self.assertEqual(
+                exported_exception["validation"]["method"],
+                "alz-assessor review validate",
+            )
+            self.assertTrue(exported_exception["validation"]["cli_available"])
             self.assertTrue(exported_exception["validation"]["valid"])
             self.assertTrue(exported_exception["validation"]["ready_to_apply"])
 

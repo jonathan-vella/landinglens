@@ -77,6 +77,45 @@ function getAllowedExportDir(sessionOverride) {
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const ARM_SCOPE_RE =
   /^\/(?:subscriptions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\/resourcegroups\/[^/?#\\]+)?|providers\/microsoft\.management\/managementgroups\/[^/?#\\]+)$/i;
+const ARM_SENSITIVE_SEGMENT_RE =
+  /(\/(?:subscriptions|tenants|managementgroups|resourcegroups)\/)([^/?#\\\s]+)/gi;
+const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+
+function redactSensitiveString(value) {
+  if (typeof value !== "string") {
+    return value;
+  }
+  return value
+    .replace(ARM_SENSITIVE_SEGMENT_RE, "$1<redacted>")
+    .replace(UUID_RE, "<redacted-uuid>");
+}
+
+function redactSensitiveIdentifiers(value) {
+  if (value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === "string") {
+    return redactSensitiveString(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSensitiveIdentifiers(item));
+  }
+  if (typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = redactSensitiveIdentifiers(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function isLocalCliExecAllowed() {
+  const raw = String(process.env.LANDINGLENS_ALLOW_LOCAL_CLI_EXEC || "")
+    .trim()
+    .toLowerCase();
+  return raw === "1" || raw === "true";
+}
 
 const servers = new Map();
 const instanceArtifacts = new Map();
@@ -976,11 +1015,13 @@ export async function handleGetControlContext(ctx, sessionOverride) {
     if (!controlSha256 && typeof raw.control_sha256 === "string" && SHA256_RE.test(raw.control_sha256)) {
       controlSha256 = raw.control_sha256;
     }
-    const planned = projectRichModeBody(raw.planned);
-    const observed = projectRichModeBody(raw.observed);
+    const planned = redactSensitiveIdentifiers(projectRichModeBody(raw.planned));
+    const observed = redactSensitiveIdentifiers(projectRichModeBody(raw.observed));
+    const sanitizedLogicalId = redactSensitiveIdentifiers(raw.logical_id ?? null);
+    const sanitizedArmId = redactSensitiveIdentifiers(raw.arm_id ?? null);
     findings.push({
-      logical_id: raw.logical_id ?? null,
-      arm_id: raw.arm_id ?? null,
+      logical_id: sanitizedLogicalId,
+      arm_id: sanitizedArmId,
       comparison: raw.comparison ?? null,
       comparison_reason: raw.comparison_reason ?? null,
       planned,
@@ -995,16 +1036,17 @@ export async function handleGetControlContext(ctx, sessionOverride) {
       if (body.fact !== null && body.fact !== undefined) {
         collectedFacts.push({
           mode: modeName,
-          logical_id: raw.logical_id ?? null,
-          arm_id: raw.arm_id ?? null,
-          fact: body.fact,
+          logical_id: sanitizedLogicalId,
+          arm_id: sanitizedArmId,
+          fact: redactSensitiveIdentifiers(body.fact),
         });
       }
       for (const link of body.evidence_links) {
-        const key = typeof link === "string" ? link : JSON.stringify(link);
+        const sanitizedLink = redactSensitiveIdentifiers(link);
+        const key = typeof sanitizedLink === "string" ? sanitizedLink : JSON.stringify(sanitizedLink);
         if (!seenLinks.has(key)) {
           seenLinks.add(key);
-          evidenceLinks.push(link);
+          evidenceLinks.push(sanitizedLink);
         }
       }
     }
@@ -1114,6 +1156,17 @@ function runAlzAssessorReviewValidate(outputPath, scope) {
       valid: true,
       ready_to_apply: null,
       warning: "Workspace .venv alz-assessor CLI could not be resolved; validated via strict schema construction.",
+    };
+  }
+
+  if (!isLocalCliExecAllowed()) {
+    return {
+      method: "schema_check_only",
+      cli_available: false,
+      valid: true,
+      ready_to_apply: null,
+      warning:
+        "Local alz-assessor CLI execution is disabled unless LANDINGLENS_ALLOW_LOCAL_CLI_EXEC=1 is set; validated via strict schema construction.",
     };
   }
 
