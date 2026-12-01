@@ -15,6 +15,11 @@ ALIASES = {
     "AZR-000196": "Azure.Storage.SecureTransfer",
     "AZR-000289": "Azure.Storage.ContainerSoftDelete",
 }
+DEFENDER_STATUS_TO_SARIF_KIND: dict[str, str] = {
+    "Healthy": "pass",
+    "Unhealthy": "fail",
+    "NotApplicable": "notApplicable",
+}
 
 
 def safe_label(value: Any) -> str:
@@ -388,3 +393,396 @@ def validate_scanner(data: Any, *, assessment: bool = False, minimized: bool = F
             or gap["reason"] != "scanner_rule_unmapped_or_producer_unverified"
         ):
             raise InputError("Unknown scanner gap")
+
+
+def _validate_common_wrap_args(
+    *,
+    scope: str,
+    mode: str,
+    evaluated_at: str,
+    artifact_hashes: dict[str, str],
+    complete: bool,
+) -> str:
+    if mode not in ("planned", "observed"):
+        raise InputError("Scanner mode must be planned or observed")
+    boundary = scope_id(scope)
+    timestamp(evaluated_at)
+    hashes(artifact_hashes)
+    if not isinstance(complete, bool):
+        raise InputError("complete must be bool")
+    return boundary
+
+
+def _try_in_scope_arm_id(candidate: Any, boundary: str) -> str | None:
+    if not isinstance(candidate, str) or not candidate.strip():
+        return None
+    try:
+        identity = canonical_id(candidate)
+    except InputError:
+        return None
+    return identity if identity.startswith(boundary + "/") else None
+
+
+def _resolve_identities(
+    rows: list[dict[str, Any]],
+    *,
+    boundary: str,
+    auto_by_index: dict[int, str],
+    supplied: dict[str, dict[str, str]] | None,
+    row_keys: list[set[str]],
+) -> list[dict[str, Any]]:
+    by_index = dict(auto_by_index)
+    if supplied is not None:
+        if not isinstance(supplied, dict):
+            raise InputError("identities must be a mapping of key to identity binding")
+        for key, binding in supplied.items():
+            if (
+                not isinstance(key, str)
+                or not key
+                or not isinstance(binding, dict)
+                or set(binding) != {"arm_id"}
+            ):
+                raise InputError(
+                    "Each supplied identity binding must map a key to {'arm_id': '<ARM ID>'}"
+                )
+            identity = canonical_id(require(binding, "arm_id", str))
+            if not identity.startswith(boundary + "/"):
+                raise InputError("Scanner target is outside the explicit scope")
+            if key.isdigit():
+                index = int(key)
+                if not 0 <= index < len(rows):
+                    raise InputError("Duplicate or invalid scanner result index")
+                by_index[index] = identity
+            else:
+                for index, keys in enumerate(row_keys):
+                    if key in keys:
+                        by_index[index] = identity
+    return [{"index": index, "arm_id": by_index[index]} for index in sorted(by_index)]
+
+
+def _psrule_row_arm_id(row: dict[str, Any], boundary: str) -> str | None:
+    target_object = row.get("targetObject")
+    candidates: list[Any] = []
+    if isinstance(target_object, dict):
+        for field in ("ResourceId", "resourceId", "id"):
+            if field in target_object:
+                candidates.append(target_object[field])
+    candidates.append(row.get("targetName"))
+    for candidate in candidates:
+        identity = _try_in_scope_arm_id(candidate, boundary)
+        if identity is not None:
+            return identity
+    return None
+
+
+def _sarif_row_keys_and_arm_id(row: dict[str, Any], boundary: str) -> tuple[set[str], str | None]:
+    keys: set[str] = set()
+    found_id: str | None = None
+    locations = row.get("locations")
+    if isinstance(locations, list):
+        for location in locations:
+            if not isinstance(location, dict):
+                continue
+            logical_locations = location.get("logicalLocations")
+            if isinstance(logical_locations, list):
+                for logical in logical_locations:
+                    if not isinstance(logical, dict):
+                        continue
+                    for field in ("fullyQualifiedName", "name"):
+                        val = logical.get(field)
+                        if isinstance(val, str) and val:
+                            keys.add(val)
+                            if found_id is None:
+                                found_id = _try_in_scope_arm_id(val, boundary)
+            physical = location.get("physicalLocation")
+            if isinstance(physical, dict):
+                artifact = physical.get("artifactLocation")
+                if isinstance(artifact, dict):
+                    uri = artifact.get("uri")
+                    if isinstance(uri, str) and uri:
+                        keys.add(uri)
+    return keys, found_id
+
+
+def _defender_resource_id(item: dict[str, Any], boundary: str) -> str | None:
+    props = item.get("properties")
+    candidates: list[Any] = []
+    if isinstance(props, dict):
+        resource_details = props.get("resourceDetails")
+        if isinstance(resource_details, dict):
+            for field in ("Id", "ResourceId", "id", "resourceId"):
+                if field in resource_details:
+                    candidates.append(resource_details[field])
+        for field in ("resourceId", "ResourceId"):
+            if field in props:
+                candidates.append(props[field])
+    item_id = item.get("id")
+    if isinstance(item_id, str):
+        marker = "/providers/microsoft.security/assessments/"
+        pos = item_id.lower().find(marker)
+        if pos > 0:
+            candidates.append(item_id[:pos])
+    for candidate in candidates:
+        identity = _try_in_scope_arm_id(candidate, boundary)
+        if identity is not None:
+            return identity
+    return None
+
+
+def wrap_psrule_export(
+    raw_output: Any,
+    *,
+    scope: str,
+    mode: str,
+    evaluated_at: str,
+    artifact_hashes: dict[str, str],
+    version: str = "1.48.0-B0228",
+    baseline: str = "Azure.Default",
+    complete: bool = True,
+    identities: dict[str, dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Wrap raw PSRule for Azure JSON output in a scanner-export 1.0 envelope."""
+    boundary = _validate_common_wrap_args(
+        scope=scope,
+        mode=mode,
+        evaluated_at=evaluated_at,
+        artifact_hashes=artifact_hashes,
+        complete=complete,
+    )
+    resolved_version = safe_label(version)
+    resolved_baseline = safe_label(baseline)
+    if (
+        not isinstance(raw_output, list)
+        or len(raw_output) > 10_000
+        or any(not isinstance(row, dict) for row in raw_output)
+    ):
+        raise InputError("Scanner results must be an object array bounded to 10,000")
+    output = copy.deepcopy(raw_output)
+    artifact_paths(output)
+    auto_by_index: dict[int, str] = {}
+    row_keys: list[set[str]] = []
+    for index, row in enumerate(output):
+        identity = _psrule_row_arm_id(row, boundary)
+        if identity is not None:
+            auto_by_index[index] = identity
+        keys: set[str] = set()
+        target_name = row.get("targetName")
+        if isinstance(target_name, str) and target_name:
+            keys.add(target_name)
+        row_keys.append(keys)
+    identity_bindings = _resolve_identities(
+        output,
+        boundary=boundary,
+        auto_by_index=auto_by_index,
+        supplied=identities,
+        row_keys=row_keys,
+    )
+    return {
+        "schema_version": "1.0",
+        "kind": "scanner-export",
+        "format": "psrule-json",
+        "scanner": {
+            "name": "PSRule.Rules.Azure",
+            "version": resolved_version,
+            "baseline": resolved_baseline,
+        },
+        "scope": boundary,
+        "mode": mode,
+        "evaluated_at": evaluated_at,
+        "artifact_hashes": dict(artifact_hashes),
+        "complete": complete,
+        "identities": identity_bindings,
+        "output": output,
+    }
+
+
+def wrap_sarif_export(
+    raw_sarif: Any,
+    *,
+    scope: str,
+    mode: str,
+    evaluated_at: str,
+    artifact_hashes: dict[str, str],
+    scanner_name: str | None = None,
+    version: str | None = None,
+    baseline: str = "default",
+    complete: bool = True,
+    identities: dict[str, dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Wrap raw SARIF 2.1.0 output (Checkov, PSRule SARIF, etc.) in scanner-export 1.0."""
+    boundary = _validate_common_wrap_args(
+        scope=scope,
+        mode=mode,
+        evaluated_at=evaluated_at,
+        artifact_hashes=artifact_hashes,
+        complete=complete,
+    )
+    if not isinstance(raw_sarif, dict) or raw_sarif.get("version") != "2.1.0":
+        raise InputError("SARIF version must be exactly 2.1.0")
+    output = copy.deepcopy(raw_sarif)
+    artifact_paths(output)
+    runs = require(output, "runs", list)
+    if len(runs) != 1 or not isinstance(runs[0], dict):
+        raise InputError("Supply one SARIF run per explicit scanner export")
+    run = runs[0]
+    tool = require(run, "tool", dict)
+    driver = require(tool, "driver", dict)
+    resolved_name = safe_label(scanner_name if scanner_name is not None else driver.get("name"))
+    driver_version = (
+        driver.get("version")
+        if driver.get("version") is not None
+        else driver.get("semanticVersion")
+    )
+    resolved_version = safe_label(version if version is not None else driver_version)
+    if driver.get("name") != resolved_name or resolved_version not in (
+        driver.get("version"),
+        driver.get("semanticVersion"),
+    ):
+        raise InputError("SARIF driver identity differs from supplied scanner provenance")
+    resolved_baseline = safe_label(baseline)
+    if "invocations" not in run or run["invocations"] is None:
+        run["invocations"] = [{"executionSuccessful": complete, "endTimeUtc": evaluated_at}]
+    else:
+        invocations = require(run, "invocations", list)
+        for invocation in invocations:
+            if isinstance(invocation, dict) and invocation.get("endTimeUtc") is not None:
+                if timestamp(invocation["endTimeUtc"]) != timestamp(evaluated_at):
+                    raise InputError(
+                        "SARIF invocation time conflicts with supplied evaluation time"
+                    )
+    rows = require(run, "results", list)
+    if len(rows) > 10_000 or any(not isinstance(row, dict) for row in rows):
+        raise InputError("Scanner results must be an object array bounded to 10,000")
+    auto_by_index: dict[int, str] = {}
+    row_keys: list[set[str]] = []
+    for index, row in enumerate(rows):
+        keys, found_id = _sarif_row_keys_and_arm_id(row, boundary)
+        if found_id is not None:
+            auto_by_index[index] = found_id
+        row_keys.append(keys)
+    identity_bindings = _resolve_identities(
+        rows,
+        boundary=boundary,
+        auto_by_index=auto_by_index,
+        supplied=identities,
+        row_keys=row_keys,
+    )
+    return {
+        "schema_version": "1.0",
+        "kind": "scanner-export",
+        "format": "sarif-2.1.0",
+        "scanner": {
+            "name": resolved_name,
+            "version": resolved_version,
+            "baseline": resolved_baseline,
+        },
+        "scope": boundary,
+        "mode": mode,
+        "evaluated_at": evaluated_at,
+        "artifact_hashes": dict(artifact_hashes),
+        "complete": complete,
+        "identities": identity_bindings,
+        "output": output,
+    }
+
+
+def wrap_defender_export(
+    raw_defender: Any,
+    *,
+    scope: str,
+    mode: str,
+    evaluated_at: str,
+    artifact_hashes: dict[str, str],
+    version: str = "2024-01-01",
+    baseline: str = "MCSB",
+    complete: bool = True,
+) -> dict[str, Any]:
+    """Convert Defender for Cloud assessment JSON into a SARIF 2.1.0 scanner-export 1.0."""
+    boundary = _validate_common_wrap_args(
+        scope=scope,
+        mode=mode,
+        evaluated_at=evaluated_at,
+        artifact_hashes=artifact_hashes,
+        complete=complete,
+    )
+    resolved_version = safe_label(version)
+    resolved_baseline = safe_label(baseline)
+    if isinstance(raw_defender, dict) and "value" in raw_defender:
+        items = require(raw_defender, "value", list)
+    elif isinstance(raw_defender, list):
+        items = raw_defender
+    else:
+        raise InputError(
+            "Defender export must be an assessment array or ARM {'value': [...]} object"
+        )
+    if len(items) > 10_000 or any(not isinstance(item, dict) for item in items):
+        raise InputError("Scanner results must be an object array bounded to 10,000")
+    sarif_results: list[dict[str, Any]] = []
+    identity_bindings: list[dict[str, Any]] = []
+    for index, item in enumerate(items):
+        rule_id = item.get("name")
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            item_id = item.get("id")
+            if isinstance(item_id, str) and item_id.strip():
+                rule_id = item_id.rstrip("/").rsplit("/", 1)[-1]
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            raise InputError("Defender assessment requires a non-empty name or id")
+        props = item.get("properties")
+        if props is not None and not isinstance(props, dict):
+            raise InputError("Defender assessment properties must be an object")
+        status_obj = props.get("status") if isinstance(props, dict) else None
+        code = status_obj.get("code") if isinstance(status_obj, dict) else None
+        kind = (
+            DEFENDER_STATUS_TO_SARIF_KIND.get(code, "review") if isinstance(code, str) else "review"
+        )
+        display_name = props.get("displayName") if isinstance(props, dict) else None
+        message_text = (
+            display_name if isinstance(display_name, str) and display_name.strip() else rule_id
+        )
+        identity = _defender_resource_id(item, boundary)
+        sarif_result: dict[str, Any] = {
+            "ruleId": rule_id,
+            "kind": kind,
+            "message": {"text": message_text},
+        }
+        if identity is not None:
+            sarif_result["locations"] = [{"logicalLocations": [{"fullyQualifiedName": identity}]}]
+            identity_bindings.append({"index": index, "arm_id": identity})
+        sarif_results.append(sarif_result)
+    sarif_output: dict[str, Any] = {
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "Microsoft.DefenderForCloud",
+                        "version": resolved_version,
+                    }
+                },
+                "invocations": [
+                    {
+                        "executionSuccessful": complete,
+                        "endTimeUtc": evaluated_at,
+                    }
+                ],
+                "results": sarif_results,
+            }
+        ],
+    }
+    return {
+        "schema_version": "1.0",
+        "kind": "scanner-export",
+        "format": "sarif-2.1.0",
+        "scanner": {
+            "name": "Microsoft.DefenderForCloud",
+            "version": resolved_version,
+            "baseline": resolved_baseline,
+        },
+        "scope": boundary,
+        "mode": mode,
+        "evaluated_at": evaluated_at,
+        "artifact_hashes": dict(artifact_hashes),
+        "complete": complete,
+        "identities": identity_bindings,
+        "output": sarif_output,
+    }

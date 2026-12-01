@@ -245,3 +245,29 @@ class QuerySignalTests(unittest.TestCase):
         changed["metadata"]["query_evidence"]["query_sha256"] = "0" * 64
         with self.assertRaisesRegex(InputError, "hash differs"):
             assess(changed, self.catalog, at=AT, evidence_tiers=True)
+
+    def test_extended_allowlist_profile_executes_and_assesses_as_signal(self):
+        extended = load_allowlist("extended")
+        self.assertEqual(len(extended["queries"]), 49)
+        self.assertEqual(sum(row["allowed"] for row in extended["queries"]), 6)
+        d0705_guid = "c10d51ef-f999-455d-bba0-5c90ece07447"
+        with self.assertRaisesRegex(InputError, "allowlisted"):
+            selected_query(d0705_guid)
+        entry = selected_query(d0705_guid, profile="extended")
+        self.assertEqual(entry["resource_type"], "microsoft.network/firewallpolicies")
+
+        fp_id = (
+            f"/subscriptions/{SUB}/resourceGroups/rg/providers/"
+            "Microsoft.Network/firewallPolicies/fp-ext"
+        )
+
+        def transport(method, url, body):
+            self.assertEqual(method, "POST")
+            return self.response([{"id": fp_id, "compliant": True}])
+
+        bundle = execute_query(transport, d0705_guid, [SUB], at=AT, profile="extended")
+        self.assertEqual(bundle["metadata"]["query_evidence"]["guid"], d0705_guid)
+        report = assess(bundle, self.catalog, at=AT, evidence_tiers=True)
+        matches = [r for r in report["results"] if r["control_id"] == "ALZ-" + d0705_guid]
+        self.assertTrue(matches)
+        self.assertEqual(matches[0]["observed"]["outcome"], "unknown")

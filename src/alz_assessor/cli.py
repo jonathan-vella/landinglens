@@ -12,21 +12,28 @@ from typing import Any
 from .arm import arm_source
 from .azure import Collector, HttpTransport
 from .bicep import compile_bicep
-from .catalog import catalog_lag, load_catalog, reviewed_refresh
+from .catalog import catalog_lag, load_catalog, load_checklist, reviewed_refresh
+from .checklist_export import import_checklist_reviews
 from .comparison import compare
-from .contracts import apply_identity_map, read_document, validate
+from .contracts import apply_identity_map, digest, read_document, validate
 from .crosswalk import inspect_crosswalk, load_crosswalk
 from .diagnostics import explain
 from .engine import assess
+from .extended_rules import apply_extended_rules
 from .plan import plan_source
 from .policy_evidence import import_policy_export
 from .preflight import preflight, render_preflight
 from .priorities import archetype_bindings
 from .replay import export_bundle, replay_bundle
-from .reports import render, render_xlsx
+from .reports import render, render_checklist_xlsx, render_xlsx
 from .review_session import ReviewSession, serve_reviews
 from .reviews import migrate_reviews, prepare_reviews, validate_reviews
-from .scanner_evidence import import_scanner
+from .scanner_evidence import (
+    import_scanner,
+    wrap_defender_export,
+    wrap_psrule_export,
+    wrap_sarif_export,
+)
 from .sources import terraform_source
 from .terraform import Analyzer, InputError, tree_hash
 
@@ -183,7 +190,9 @@ def main() -> int:
     explanation.add_argument("reason")
     explanation.add_argument("--format", choices=["json", "text"], default="text")
     review = commands.add_parser("review", help="Prepare or validate explicit local human reviews")
-    review.add_argument("operation", choices=["prepare", "validate", "serve", "migrate"])
+    review.add_argument(
+        "operation", choices=["prepare", "validate", "serve", "migrate", "import-checklist"]
+    )
     review.add_argument("source", type=Path)
     review.add_argument("--catalog")
     review.add_argument("--from-catalog")
@@ -192,6 +201,10 @@ def main() -> int:
     review.add_argument("--control", action="append", default=[])
     review.add_argument("--confirm-control", action="append", default=[])
     review.add_argument("--kind", choices=["manual", "exceptions"], default="manual")
+    review.add_argument("--mode", choices=["planned", "observed"], default="observed")
+    review.add_argument("--reviewer")
+    review.add_argument("--valid-from")
+    review.add_argument("--valid-until")
     review.add_argument("--at")
     review.add_argument("--output", type=Path)
     review.add_argument("--directory", type=Path)
@@ -219,6 +232,8 @@ def main() -> int:
     assessment.add_argument("--manual", type=Path)
     assessment.add_argument("--exceptions", type=Path)
     assessment.add_argument("--catalog")
+    assessment.add_argument("--checklist")
+    assessment.add_argument("--extended-rules", action="store_true")
     assessment.add_argument(
         "--landing-zone", choices=["platform", "application"], default="platform"
     )
@@ -247,6 +262,22 @@ def main() -> int:
     compose_command.add_argument("--output", type=Path)
     rendering = commands.add_parser("render", help="Render an existing assessment")
     rendering.add_argument("source", type=Path)
+    rendering.add_argument("--evidence", type=Path)
+    scanner_command = commands.add_parser(
+        "scanner", help="Wrap raw scanner exports into validated scanner-export 1.0 bundles"
+    )
+    scanner_command.add_argument("operation", choices=["wrap"])
+    scanner_command.add_argument("source", type=Path)
+    scanner_command.add_argument(
+        "--scanner-format", choices=["psrule", "sarif", "defender"], required=True
+    )
+    scanner_command.add_argument("--scope", required=True)
+    scanner_command.add_argument("--mode", choices=["planned", "observed"], required=True)
+    scanner_command.add_argument("--evaluated-at", required=True)
+    scanner_command.add_argument("--scanner-name")
+    scanner_command.add_argument("--scanner-version")
+    scanner_command.add_argument("--baseline")
+    scanner_command.add_argument("--output", type=Path)
     catalog_command = commands.add_parser(
         "catalog", help="Inspect, validate or explicitly refresh a reviewed local catalog"
     )
@@ -270,11 +301,23 @@ def main() -> int:
     collection.add_argument("--inventory-authorized", action="store_true")
     collection.add_argument("--resource-graph", action="store_true")
     collection.add_argument("--query-guid")
+    collection.add_argument("--query-profile", choices=["baseline", "extended"], default="baseline")
     collection.add_argument("--output", type=Path)
     for command in (assessment, comparison, rendering):
         command.add_argument(
             "--format",
-            choices=["json", "markdown", "html", "sarif", "pr-summary", "csv", "xlsx"],
+            choices=[
+                "json",
+                "markdown",
+                "html",
+                "sarif",
+                "pr-summary",
+                "csv",
+                "xlsx",
+                "alz-doc",
+                "checklist-json",
+                "checklist-xlsx",
+            ],
             default="json",
         )
         command.add_argument("--output", type=Path)
@@ -283,7 +326,7 @@ def main() -> int:
         command.add_argument("--sarif-base", type=Path)
     args = parser.parse_args()
     try:
-        if getattr(args, "format", None) == "xlsx" and not args.output:
+        if getattr(args, "format", None) in {"xlsx", "checklist-xlsx"} and not args.output:
             raise InputError("XLSX output requires an explicit --output file")
         if args.command == "interview":
             from .interviews import compile_interview, prepare_interview, question_bank
@@ -379,6 +422,32 @@ def main() -> int:
                     "for review migrate"
                 )
             catalog = load_catalog(args.catalog)
+            if args.operation == "import-checklist":
+                if (
+                    not args.scope
+                    or not args.reviewer
+                    or not args.valid_from
+                    or not args.valid_until
+                ):
+                    raise InputError(
+                        "review import-checklist requires --scope, --reviewer, "
+                        "--valid-from and --valid-until"
+                    )
+                result = import_checklist_reviews(
+                    args.source,
+                    catalog=catalog,
+                    scope=args.scope,
+                    mode=args.mode,
+                    reviewer=args.reviewer,
+                    valid_from=args.valid_from,
+                    valid_until=args.valid_until,
+                )
+                output = json.dumps(result, indent=2) + "\n"
+                if args.output:
+                    args.output.write_text(output, encoding="utf-8")
+                else:
+                    sys.stdout.write(output)
+                return 0
             if args.operation == "serve":
                 if not args.directory or any((args.scope, args.at, args.output, args.control)):
                     raise InputError(
@@ -444,6 +513,49 @@ def main() -> int:
             else:
                 sys.stdout.write(output)
             return 0
+        if args.command == "scanner":
+            raw_bytes = args.source.read_bytes()
+            raw_data = json.loads(raw_bytes.decode("utf-8"))
+            import hashlib
+
+            file_hashes = {args.source.name: hashlib.sha256(raw_bytes).hexdigest()}
+            if args.scanner_format == "psrule":
+                wrapped = wrap_psrule_export(
+                    raw_data,
+                    scope=args.scope,
+                    mode=args.mode,
+                    evaluated_at=args.evaluated_at,
+                    artifact_hashes=file_hashes,
+                    version=args.scanner_version or "1.48.0-B0228",
+                    baseline=args.baseline or "Azure.Default",
+                )
+            elif args.scanner_format == "sarif":
+                wrapped = wrap_sarif_export(
+                    raw_data,
+                    scope=args.scope,
+                    mode=args.mode,
+                    evaluated_at=args.evaluated_at,
+                    artifact_hashes=file_hashes,
+                    scanner_name=args.scanner_name,
+                    version=args.scanner_version,
+                    baseline=args.baseline or "default",
+                )
+            else:
+                wrapped = wrap_defender_export(
+                    raw_data,
+                    scope=args.scope,
+                    mode=args.mode,
+                    evaluated_at=args.evaluated_at,
+                    artifact_hashes=file_hashes,
+                    version=args.scanner_version or "2024-01-01",
+                    baseline=args.baseline or "MCSB",
+                )
+            output = json.dumps(wrapped, indent=2) + "\n"
+            if args.output:
+                args.output.write_text(output, encoding="utf-8")
+            else:
+                sys.stdout.write(output)
+            return 0
         if args.command == "explain":
             guidance = explain(args.reason)
             print(
@@ -481,13 +593,16 @@ def main() -> int:
                 else:
                     sys.stdout.write(output)
                 return 2 if result["readiness"] == "blocked" else 0
+            if args.catalog and args.checklist:
+                raise InputError("Specify either --catalog or --checklist, not both")
+            selected_catalog = (
+                load_checklist(args.checklist) if args.checklist else load_catalog(args.catalog)
+            )
             bundle = load_evidence(args)
             if args.scanner_evidence:
                 if not args.evidence_tiers:
                     raise InputError("--scanner-evidence requires explicit --evidence-tiers")
-                bundle = import_scanner(
-                    bundle, read_json(args.scanner_evidence), load_catalog(args.catalog)
-                )
+                bundle = import_scanner(bundle, read_json(args.scanner_evidence), selected_catalog)
             if args.policy_evidence:
                 if not args.evidence_tiers:
                     raise InputError("--policy-evidence requires explicit --evidence-tiers")
@@ -499,8 +614,6 @@ def main() -> int:
                 if "archetype_bindings" in (bundle.get("metadata") or {}):
                     raise InputError("Saved evidence already has immutable archetype bindings")
                 bundle.setdefault("metadata", {})["archetype_bindings"] = binding
-                from .contracts import digest
-
                 bundle["artifact_hashes"]["explicit-archetype-bindings"] = digest(binding)
             if args.evidence_output:
                 args.evidence_output.write_text(
@@ -509,7 +622,7 @@ def main() -> int:
                 )
             result = assess(
                 bundle,
-                load_catalog(args.catalog),
+                selected_catalog,
                 landing_zone=args.landing_zone,
                 at=args.at,
                 max_age_hours=args.max_age_hours,
@@ -517,6 +630,8 @@ def main() -> int:
                 exceptions=read_json(args.exceptions) if args.exceptions else None,
                 evidence_tiers=args.evidence_tiers,
             )
+            if args.extended_rules:
+                result = apply_extended_rules(result, bundle)
         elif args.command == "compare":
             result = compare(read_json(args.planned), read_json(args.observed), args.at)
         elif args.command == "compose":
@@ -538,7 +653,7 @@ def main() -> int:
             if args.query_guid:
                 from .query_signals import selected_query
 
-                selected_query(args.query_guid)
+                selected_query(args.query_guid, profile=args.query_profile)
                 if args.management_group or args.resource_graph or args.inventory_authorized:
                     raise InputError(
                         "Query Signals require explicit --subscription only, no inventory flags"
@@ -551,7 +666,12 @@ def main() -> int:
             if args.query_guid:
                 from .query_signals import execute_query
 
-                result = execute_query(HttpTransport(token), args.query_guid, args.subscription)
+                result = execute_query(
+                    HttpTransport(token),
+                    args.query_guid,
+                    args.subscription,
+                    profile=args.query_profile,
+                )
                 output = json.dumps(result, indent=2) + "\n"
                 if args.output:
                     args.output.write_text(output, encoding="utf-8")
@@ -651,15 +771,33 @@ def main() -> int:
             and args.format != "sarif"
         ):
             raise InputError("--sarif-base is only valid for explicit SARIF output")
-        if args.command in {"assess", "compare", "render"} and args.format == "xlsx":
-            content = render_xlsx(result, args.minimize)
+        if args.command in {"assess", "compare", "render"} and args.format in {
+            "xlsx",
+            "checklist-xlsx",
+        }:
+            content = (
+                render_checklist_xlsx(result, args.minimize)
+                if args.format == "checklist-xlsx"
+                else render_xlsx(result, args.minimize)
+            )
             with args.output.open("xb") as stream:
                 stream.write(content)
             return 0
+        render_evidence: dict[str, Any] | None = None
+        if args.command == "assess":
+            render_evidence = bundle
+        elif args.command == "render" and args.evidence:
+            render_evidence = validate(read_json(args.evidence), "evidence")
         output = (
             json.dumps(result, indent=2) + "\n"
             if args.command.startswith("spike-") or args.command in {"catalog", "collect"}
-            else render(result, args.format, args.minimize, sarif_base=args.sarif_base)
+            else render(
+                result,
+                args.format,
+                args.minimize,
+                sarif_base=args.sarif_base,
+                evidence=render_evidence,
+            )
         )
         if getattr(args, "output", None):
             args.output.write_text(output, encoding="utf-8")
