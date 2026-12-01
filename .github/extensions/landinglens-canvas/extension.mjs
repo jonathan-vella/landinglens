@@ -7,9 +7,73 @@ import path from "node:path";
 import { CanvasError, createCanvas, joinSession } from "@github/copilot-sdk/extension";
 
 const MAX_ASSESSMENT_BYTES = 8_000_000;
+const MAX_TOOL_STRING_CHARS = 4_000;
 const ALLOWED_SCHEMA_VERSIONS = new Set(["1.0", "1.1", "1.2"]);
 const MANUAL_DECISIONS = new Set(["pass", "fail", "not_applicable"]);
 const EXCEPTION_DECISIONS = new Set(["accepted", "rejected"]);
+
+const PRESERVED_TOOL_KEYS = new Set([
+  "control_id",
+  "upstream_id",
+  "control_sha256",
+  "kind",
+  "decision",
+  "status",
+  "outcome",
+  "tier",
+  "severity",
+  "automation",
+  "mode",
+  "freshness",
+  "valid_from",
+  "valid_until",
+]);
+
+function neutralizeToolString(value) {
+  const normalized = String(value).replace(/\r\n?/g, "\n");
+  const bounded =
+    normalized.length > MAX_TOOL_STRING_CHARS
+      ? `${normalized.slice(0, MAX_TOOL_STRING_CHARS)}\n[truncated]`
+      : normalized;
+  return bounded
+    .split("\n")
+    .map((line) => `| ${line}`)
+    .join("\n");
+}
+
+function neutralizeForToolOutput(value, key = null) {
+  if (value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === "string") {
+    if (key && PRESERVED_TOOL_KEYS.has(key)) {
+      return value;
+    }
+    return neutralizeToolString(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => neutralizeForToolOutput(item));
+  }
+  if (typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = neutralizeForToolOutput(v, k);
+    }
+    return out;
+  }
+  return value;
+}
+
+function getAllowedExportDir(sessionOverride) {
+  const target = sessionOverride ?? activeSession;
+  const workspaceBase =
+    (target && typeof target.workspacePath === "string" && target.workspacePath.trim()) ||
+    process.cwd();
+  const realBase = fs.realpathSync(workspaceBase);
+  const exportDir = path.join(realBase, ".github", "extensions", "landinglens-canvas", "exports");
+  fs.mkdirSync(exportDir, { recursive: true });
+  return fs.realpathSync(exportDir);
+}
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const ARM_SCOPE_RE =
   /^\/(?:subscriptions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\/resourcegroups\/[^/?#\\]+)?|providers\/microsoft\.management\/managementgroups\/[^/?#\\]+)$/i;
@@ -980,7 +1044,7 @@ export async function handleGetControlContext(ctx, sessionOverride) {
     control_id: match.control_id,
     upstream_id: match.upstream_id,
     control_sha256: controlSha256,
-    recommendation: match.recommendation,
+    recommendation: neutralizeForToolOutput(match.recommendation),
     design_area: match.design_area,
     severity: match.severity,
     automation: match.automation,
@@ -988,15 +1052,17 @@ export async function handleGetControlContext(ctx, sessionOverride) {
     tier: match.tier,
     scopes: Array.isArray(state.scopes) ? state.scopes : [],
     guidance: {
-      rationale: match.rationale,
-      evidence_requirements: match.evidence_requirements,
-      references: match.references,
+      rationale: neutralizeForToolOutput(match.rationale),
+      evidence_requirements: neutralizeForToolOutput(match.evidence_requirements),
+      references: neutralizeForToolOutput(match.references),
     },
-    collected_facts: collectedFacts,
-    evidence_links: evidenceLinks,
-    signals,
-    findings,
-    current_draft: (state.drafts && state.drafts[match.control_id]) || null,
+    collected_facts: neutralizeForToolOutput(collectedFacts),
+    evidence_links: neutralizeForToolOutput(evidenceLinks),
+    signals: neutralizeForToolOutput(signals),
+    findings: neutralizeForToolOutput(findings),
+    current_draft: neutralizeForToolOutput(
+      (state.drafts && state.drafts[match.control_id]) || null
+    ),
   };
 }
 
@@ -1167,11 +1233,14 @@ export async function handleExportDecisions(ctx, sessionOverride) {
     entries,
   };
 
+  const allowedExportDir = getAllowedExportDir(sessionOverride);
   let rawOutputPath = input.output_path;
   if (typeof rawOutputPath !== "string" || !rawOutputPath.trim()) {
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     const suffix = crypto.randomBytes(3).toString("hex");
-    rawOutputPath = `landinglens-${canonicalKind}-${stamp}-${suffix}.json`;
+    rawOutputPath = path.join(allowedExportDir, `landinglens-${canonicalKind}-${stamp}-${suffix}.json`);
+  } else if (!path.isAbsolute(rawOutputPath) && !rawOutputPath.includes("/") && !rawOutputPath.includes("\\")) {
+    rawOutputPath = path.join(allowedExportDir, rawOutputPath);
   }
 
   const safeOutputPath = resolveSafeOutputPath(
@@ -1179,6 +1248,16 @@ export async function handleExportDecisions(ctx, sessionOverride) {
     { overwrite: Boolean(input.overwrite) },
     sessionOverride
   );
+  if (path.extname(safeOutputPath).toLowerCase() !== ".json") {
+    throw new CanvasError("invalid_path", "Export output path must end with .json.");
+  }
+  const normalizedTarget = path.resolve(safeOutputPath);
+  if (!isSubpath(allowedExportDir, normalizedTarget)) {
+    throw new CanvasError(
+      "invalid_path",
+      "Export output path must reside inside the dedicated landinglens-canvas exports directory."
+    );
+  }
   fs.mkdirSync(path.dirname(safeOutputPath), { recursive: true });
   fs.writeFileSync(safeOutputPath, `${JSON.stringify(reviewDoc, null, 2)}\n`, "utf8");
 

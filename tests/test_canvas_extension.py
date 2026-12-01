@@ -287,7 +287,7 @@ await expectCanvasError(
   "control_not_found"
 );
 
-// 8c. Test export_decisions path safety (traversal + outside workspace)
+// 8c. Test export_decisions path safety (traversal, outside exports dir, non-json)
 await expectCanvasError(
   () =>
     actions.export_decisions.handler({
@@ -306,8 +306,36 @@ await expectCanvasError(
   "invalid_path"
 );
 
-// Export manual review to explicit workspace path
-const manualExportPath = path.join(workspaceDir, "exported-manual-review.json");
+await expectCanvasError(
+  () =>
+    actions.export_decisions.handler({
+      instanceId: "panel-1",
+      input: {
+        kind: "manual",
+        output_path: path.join(workspaceDir, "not-in-exports.json"),
+      },
+    }),
+  "invalid_path"
+);
+
+await expectCanvasError(
+  () =>
+    actions.export_decisions.handler({
+      instanceId: "panel-1",
+      input: { kind: "manual", output_path: "not-json.txt" },
+    }),
+  "invalid_path"
+);
+
+// Export manual review to dedicated exports directory
+const exportsDir = path.join(
+  workspaceDir,
+  ".github",
+  "extensions",
+  "landinglens-canvas",
+  "exports"
+);
+const manualExportPath = path.join(exportsDir, "exported-manual-review.json");
 const exportedManual = await actions.export_decisions.handler({
   instanceId: "panel-1",
   input: { kind: "manual", output_path: manualExportPath },
@@ -338,7 +366,7 @@ const stagedException = await actions.stage_decision.handler({
   },
 });
 
-const exceptionExportPath = path.join(workspaceDir, "exported-exception-review.json");
+const exceptionExportPath = path.join(exportsDir, "exported-exception-review.json");
 const exportedException = await actions.export_decisions.handler({
   instanceId: "panel-1",
   input: { kind: "exception-review", output_path: exceptionExportPath },
@@ -562,17 +590,19 @@ class CanvasExtensionTests(unittest.TestCase):
             self.assertEqual(staged["draft"]["status"], "draft_not_saved_or_approved")
             self.assertEqual(staged["draft"]["control_id"], selected["control_id"])
 
-            # Verify get_control_context returns rich context, guidance, signals, and current draft
+            # Verify get_control_context returns neutralized text fields with IDs/enums preserved
             selected_ctx = result["selectedContext"]
             self.assertEqual(selected_ctx["control_id"], selected["control_id"])
             self.assertEqual(selected_ctx["upstream_id"], "D01.01")
             self.assertEqual(len(selected_ctx["control_sha256"]), 64)
+            self.assertTrue(selected_ctx["recommendation"].startswith("| "))
             self.assertIn("rationale", selected_ctx["guidance"])
             self.assertIn("evidence_requirements", selected_ctx["guidance"])
             self.assertIn("references", selected_ctx["guidance"])
             self.assertIn("signals", selected_ctx)
             self.assertIsNotNone(selected_ctx["current_draft"])
             self.assertEqual(selected_ctx["current_draft"]["decision"], "pass")
+            self.assertTrue(selected_ctx["current_draft"]["rationale"].startswith("| "))
 
             failing_ctx = result["failingContext"]
             self.assertIsNotNone(failing_ctx)
