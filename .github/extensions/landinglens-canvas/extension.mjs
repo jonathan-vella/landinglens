@@ -79,6 +79,15 @@ const ARM_SCOPE_RE =
 const ARM_SENSITIVE_SEGMENT_RE =
   /(\/(?:subscriptions|tenants|managementgroups|resourcegroups)\/)([^/?#\\\s]+)/gi;
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+const SENSITIVE_KEY_RE =
+  /(?:token|secret|password|passwd|connection[_-]?string|access[_-]?keys?|api[_-]?keys?|private[_-]?keys?|shared[_-]?access|authorization|credentials?)/i;
+const PEM_PRIVATE_KEY_RE =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
+const BEARER_TOKEN_RE = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi;
+const SECRET_KV_RE =
+  /\b(AccountKey|SharedAccessKey|SharedAccessSignature|Password|Pwd|Secret|AccessKey|ApiKey|Token)(\s*=\s*)([^;\s"']+)/gi;
+const SHARED_ACCESS_SIG_RE = /\b(SharedAccessSignature\s+)([^\s"']+)/gi;
+const SAS_SIG_PARAM_RE = /([?&]sig=)([^&\s"']+)/gi;
 
 function redactSensitiveString(value) {
   if (typeof value !== "string") {
@@ -103,6 +112,42 @@ function redactSensitiveIdentifiers(value) {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
       out[k] = redactSensitiveIdentifiers(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function redactSensitiveSecretString(value) {
+  if (typeof value !== "string") {
+    return value;
+  }
+  return value
+    .replace(PEM_PRIVATE_KEY_RE, "<redacted-secret>")
+    .replace(BEARER_TOKEN_RE, "$1<redacted-secret>")
+    .replace(SECRET_KV_RE, "$1$2<redacted-secret>")
+    .replace(SHARED_ACCESS_SIG_RE, "$1<redacted-secret>")
+    .replace(SAS_SIG_PARAM_RE, "$1<redacted-secret>");
+}
+
+function redactSensitiveSecrets(value) {
+  if (value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === "string") {
+    return redactSensitiveSecretString(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSensitiveSecrets(item));
+  }
+  if (typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (SENSITIVE_KEY_RE.test(k) && v !== null && v !== undefined && typeof v !== "boolean") {
+        out[k] = "<redacted-secret>";
+      } else {
+        out[k] = redactSensitiveSecrets(v);
+      }
     }
     return out;
   }
@@ -1007,8 +1052,12 @@ export async function handleGetControlContext(ctx, sessionOverride) {
     if (!controlSha256 && typeof raw.control_sha256 === "string" && SHA256_RE.test(raw.control_sha256)) {
       controlSha256 = raw.control_sha256;
     }
-    const planned = redactSensitiveIdentifiers(projectRichModeBody(raw.planned));
-    const observed = redactSensitiveIdentifiers(projectRichModeBody(raw.observed));
+    const planned = redactSensitiveSecrets(
+      redactSensitiveIdentifiers(projectRichModeBody(raw.planned))
+    );
+    const observed = redactSensitiveSecrets(
+      redactSensitiveIdentifiers(projectRichModeBody(raw.observed))
+    );
     const sanitizedLogicalId = redactSensitiveIdentifiers(raw.logical_id ?? null);
     const sanitizedArmId = redactSensitiveIdentifiers(raw.arm_id ?? null);
     findings.push({
@@ -1030,7 +1079,7 @@ export async function handleGetControlContext(ctx, sessionOverride) {
           mode: modeName,
           logical_id: sanitizedLogicalId,
           arm_id: sanitizedArmId,
-          fact: redactSensitiveIdentifiers(body.fact),
+          fact: redactSensitiveSecrets(redactSensitiveIdentifiers(body.fact)),
         });
       }
       for (const link of body.evidence_links) {
@@ -1256,7 +1305,7 @@ export async function handleExportDecisions(ctx, sessionOverride) {
   if (typeof input.confirm_export !== "string" || input.confirm_export !== expectedConfirm) {
     throw new CanvasError(
       "confirmation_required",
-      `Explicit confirmation required before writing review file. Re-run export_decisions with confirm_export set to "${expectedConfirm}".`
+      `Explicit confirmation required before writing review file "${normalizedTarget}". Re-run export_decisions with an explicit confirm_export token computed for the target export path and review document hash.`
     );
   }
 

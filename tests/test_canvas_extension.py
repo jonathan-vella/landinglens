@@ -21,6 +21,7 @@ MANIFEST_JSON = EXTENSION_DIR / "copilot-extension.json"
 
 
 NODE_HARNESS = r"""
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -328,15 +329,48 @@ await expectCanvasError(
 );
 
 // Export manual review to dedicated exports directory (two-step confirmation gate)
+const realWorkspaceDir = fs.realpathSync(workspaceDir);
 const exportsDir = path.join(
-  workspaceDir,
+  realWorkspaceDir,
   ".github",
   "extensions",
   "landinglens-canvas",
   "exports"
 );
+const assessmentDoc = JSON.parse(fs.readFileSync(assessmentPath, "utf8"));
+function buildConfirmToken(outputPath, kind, draft) {
+  const resultMatch = assessmentDoc.results.find((r) => r.control_id === draft.control_id);
+  const reviewDoc = {
+    schema_version: "1.1",
+    kind,
+    entries: [
+      {
+        control_id: draft.control_id,
+        control_sha256: resultMatch.control_sha256,
+        scope: selectedContext.scopes[0],
+        reviewer: draft.reviewer,
+        evidence: draft.evidence,
+        rationale: draft.rationale,
+        valid_from: draft.valid_from,
+        valid_until: draft.valid_until,
+        ...(kind === "manual" ? { outcome: draft.decision } : { disposition: draft.decision }),
+      },
+    ],
+  };
+  const serialized = `${JSON.stringify(reviewDoc, null, 2)}\n`;
+  const contentHash = crypto.createHash("sha256").update(serialized, "utf8").digest("hex");
+  return {
+    token: `confirm:${path.resolve(outputPath)}:${contentHash}`,
+    contentHash,
+  };
+}
+
 const manualExportPath = path.join(exportsDir, "exported-manual-review.json");
-let manualConfirmToken = null;
+const { token: manualConfirmToken, contentHash: manualContentHash } = buildConfirmToken(
+  manualExportPath,
+  "manual",
+  staged.draft
+);
 try {
   await actions.export_decisions.handler({
     instanceId: "panel-1",
@@ -347,11 +381,10 @@ try {
   if (!err || err.code !== "confirmation_required") {
     throw new Error(`Expected confirmation_required, got ${err && err.code}`);
   }
-  const m = String(err.message).match(/"(confirm:[^"]+)"/);
-  if (!m) {
-    throw new Error(`Confirmation token missing from error message: ${err.message}`);
+  const msg = String(err.message);
+  if (msg.includes("confirm:") || msg.includes(manualContentHash)) {
+    throw new Error(`Confirmation error message must not leak token or hash: ${msg}`);
   }
-  manualConfirmToken = m[1];
 }
 if (fs.existsSync(manualExportPath)) {
   throw new Error("Unconfirmed export must not write file");
@@ -395,7 +428,11 @@ const stagedException = await actions.stage_decision.handler({
 });
 
 const exceptionExportPath = path.join(exportsDir, "exported-exception-review.json");
-let exceptionConfirmToken = null;
+const { token: exceptionConfirmToken, contentHash: exceptionContentHash } = buildConfirmToken(
+  exceptionExportPath,
+  "exceptions",
+  stagedException.draft
+);
 try {
   await actions.export_decisions.handler({
     instanceId: "panel-1",
@@ -406,11 +443,10 @@ try {
   if (!err || err.code !== "confirmation_required") {
     throw new Error(`Expected confirmation_required, got ${err && err.code}`);
   }
-  const m = String(err.message).match(/"(confirm:[^"]+)"/);
-  if (!m) {
-    throw new Error(`Confirmation token missing from error message: ${err.message}`);
+  const msg = String(err.message);
+  if (msg.includes("confirm:") || msg.includes(exceptionContentHash)) {
+    throw new Error(`Confirmation error message must not leak token or hash: ${msg}`);
   }
-  exceptionConfirmToken = m[1];
 }
 const exportedException = await actions.export_decisions.handler({
   instanceId: "panel-1",
@@ -544,6 +580,32 @@ class CanvasExtensionTests(unittest.TestCase):
                 *assessment["results"][0]["references"],
                 {"guidance": "http://insecure.example.com/guide"},
             ]
+            # Inject secret-like values into a failing result's fact to verify secret redaction
+            for res in assessment["results"]:
+                planned_body = res.get("planned")
+                if isinstance(planned_body, dict) and planned_body.get("outcome") == "fail":
+                    base_fact = planned_body.get("fact")
+                    secret_fields = {
+                        "connection_info": (
+                            "DefaultEndpointsProtocol=https;AccountName=stg1;"
+                            "AccountKey=superSecretStorageKey12345==;"
+                            "EndpointSuffix=core.windows.net"
+                        ),
+                        "auth_header": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secretpayload",
+                        "sas_url": (
+                            "https://stg1.blob.core.windows.net/c/b"
+                            "?sv=2022-11-02&sig=secretSigValue%3D"
+                        ),
+                        "accessKeys": ["primary-secret-key-999"],
+                        "privateKey": (
+                            "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBg\n-----END PRIVATE KEY-----"
+                        ),
+                    }
+                    if isinstance(base_fact, dict):
+                        planned_body["fact"] = {**base_fact, **secret_fields}
+                    else:
+                        planned_body["fact"] = {"value": base_fact, **secret_fields}
+                    break
 
             assessment_file = workspace_root / "assessment.json"
             assessment_file.write_text(json.dumps(assessment), encoding="utf-8")
@@ -664,6 +726,17 @@ class CanvasExtensionTests(unittest.TestCase):
                 self.assertNotIn("/resourceGroups/rg1", serialized)
             self.assertIn("<redacted>", json.dumps(failing_ctx["findings"]))
             self.assertIn("<redacted>", json.dumps(failing_ctx["collected_facts"]))
+            for field_name in ("findings", "collected_facts"):
+                serialized = json.dumps(failing_ctx[field_name])
+                for raw_secret in (
+                    "superSecretStorageKey12345==",
+                    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.secretpayload",
+                    "secretSigValue%3D",
+                    "primary-secret-key-999",
+                    "MIIEvAIBADANBg",
+                ):
+                    self.assertNotIn(raw_secret, serialized)
+                self.assertIn("<redacted-secret>", serialized)
 
             # Verify export_decisions produces schema-valid manual and exceptions review files
             # Canvas stays on schema_check_only (no subprocess execution)
