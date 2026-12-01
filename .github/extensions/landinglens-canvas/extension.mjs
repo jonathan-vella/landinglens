@@ -1258,8 +1258,18 @@ export async function handleExportDecisions(ctx, sessionOverride) {
       "Export output path must reside inside the dedicated landinglens-canvas exports directory."
     );
   }
+  const serialized = `${JSON.stringify(reviewDoc, null, 2)}\n`;
+  const contentHash = crypto.createHash("sha256").update(serialized, "utf8").digest("hex");
+  const expectedConfirm = `confirm:${normalizedTarget}:${contentHash}`;
+  if (typeof input.confirm_export !== "string" || input.confirm_export !== expectedConfirm) {
+    throw new CanvasError(
+      "confirmation_required",
+      `Explicit confirmation required before writing review file. Re-run export_decisions with confirm_export set to "${expectedConfirm}".`
+    );
+  }
+
   fs.mkdirSync(path.dirname(safeOutputPath), { recursive: true });
-  fs.writeFileSync(safeOutputPath, `${JSON.stringify(reviewDoc, null, 2)}\n`, "utf8");
+  fs.writeFileSync(safeOutputPath, serialized, "utf8");
 
   const validation = runAlzAssessorReviewValidate(safeOutputPath, resolvedScope);
   logInfo(
@@ -2029,6 +2039,7 @@ export const canvasDeclaration = createCanvas({
             items: { type: "string", minLength: 1 },
           },
           overwrite: { type: "boolean" },
+          confirm_export: { type: "string", minLength: 1 },
         },
         required: ["kind"],
         additionalProperties: false,

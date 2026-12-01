@@ -327,7 +327,7 @@ await expectCanvasError(
   "invalid_path"
 );
 
-// Export manual review to dedicated exports directory
+// Export manual review to dedicated exports directory (two-step confirmation gate)
 const exportsDir = path.join(
   workspaceDir,
   ".github",
@@ -336,9 +336,33 @@ const exportsDir = path.join(
   "exports"
 );
 const manualExportPath = path.join(exportsDir, "exported-manual-review.json");
+let manualConfirmToken = null;
+try {
+  await actions.export_decisions.handler({
+    instanceId: "panel-1",
+    input: { kind: "manual", output_path: manualExportPath },
+  });
+  throw new Error("Expected confirmation_required error for unconfirmed manual export");
+} catch (err) {
+  if (!err || err.code !== "confirmation_required") {
+    throw new Error(`Expected confirmation_required, got ${err && err.code}`);
+  }
+  const m = String(err.message).match(/"(confirm:[^"]+)"/);
+  if (!m) {
+    throw new Error(`Confirmation token missing from error message: ${err.message}`);
+  }
+  manualConfirmToken = m[1];
+}
+if (fs.existsSync(manualExportPath)) {
+  throw new Error("Unconfirmed export must not write file");
+}
 const exportedManual = await actions.export_decisions.handler({
   instanceId: "panel-1",
-  input: { kind: "manual", output_path: manualExportPath },
+  input: {
+    kind: "manual",
+    output_path: manualExportPath,
+    confirm_export: manualConfirmToken,
+  },
 });
 
 // Refuses to overwrite existing file without overwrite: true
@@ -346,7 +370,11 @@ await expectCanvasError(
   () =>
     actions.export_decisions.handler({
       instanceId: "panel-1",
-      input: { kind: "manual", output_path: manualExportPath },
+      input: {
+        kind: "manual",
+        output_path: manualExportPath,
+        confirm_export: manualConfirmToken,
+      },
     }),
   "file_exists"
 );
@@ -367,9 +395,30 @@ const stagedException = await actions.stage_decision.handler({
 });
 
 const exceptionExportPath = path.join(exportsDir, "exported-exception-review.json");
+let exceptionConfirmToken = null;
+try {
+  await actions.export_decisions.handler({
+    instanceId: "panel-1",
+    input: { kind: "exception-review", output_path: exceptionExportPath },
+  });
+  throw new Error("Expected confirmation_required error for unconfirmed exception export");
+} catch (err) {
+  if (!err || err.code !== "confirmation_required") {
+    throw new Error(`Expected confirmation_required, got ${err && err.code}`);
+  }
+  const m = String(err.message).match(/"(confirm:[^"]+)"/);
+  if (!m) {
+    throw new Error(`Confirmation token missing from error message: ${err.message}`);
+  }
+  exceptionConfirmToken = m[1];
+}
 const exportedException = await actions.export_decisions.handler({
   instanceId: "panel-1",
-  input: { kind: "exception-review", output_path: exceptionExportPath },
+  input: {
+    kind: "exception-review",
+    output_path: exceptionExportPath,
+    confirm_export: exceptionConfirmToken,
+  },
 });
 
 // 9. Verify POST /stage rejects invalid Origin and accepts matching Origin
