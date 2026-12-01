@@ -492,3 +492,41 @@ definition references remained outside the approved boundary; those reads were
 not attempted. Inventory and definition completeness therefore cannot be claimed.
 PolicyStates retain original timestamps; no evaluation was triggered. No MCP
 resource calls, login, permission changes, deployment or remediation occurred.
+
+## Opt-in live-collection smoke verification
+
+`tools/live_collect_smoke.py` provides an opt-in, read-only smoke check for an
+explicit subscription scope. It never logs in, never acquires tokens
+automatically, and never prints or writes bearer tokens.
+
+### Offline dry-run (default)
+
+Without `--confirm-authorized` (or with `--dry-run`), the script makes zero
+network requests. It validates the subscription UUID format, verifies that the
+packaged query allowlist loads cleanly, and prints the planned read-only
+collector operations as JSON:
+
+```bash
+python tools/live_collect_smoke.py --subscription 00000000-0000-0000-0000-000000000001 --dry-run
+```
+
+### Authorized sandbox run
+
+For an explicitly authorized sandbox subscription, supply an existing ARM token
+in `LANDINGLENS_ARM_TOKEN` (or `--token-env NAME`), pass `--confirm-authorized`,
+and point `--output-dir` at a new directory that does not already exist:
+
+```bash
+python tools/live_collect_smoke.py \
+  --subscription <AUTHORIZED_SUBSCRIPTION_UUID> \
+  --confirm-authorized \
+  --output-dir ./smoke-out
+```
+
+Pass `--query-guid <ALLOWLISTED_GUID>` (repeatable) to also exercise
+allowlisted Azure Resource Graph query signals. The script runs LandingLens's
+existing read-only collector and `assess --input evidence --evidence-tiers`,
+writes the collected bundles and assessments into `--output-dir`, and prints a
+concise JSON summary of resource, diagnostic, policy-signal, and query-signal
+counts.
+

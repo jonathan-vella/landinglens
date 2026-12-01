@@ -180,14 +180,27 @@ Render a saved assessment in the format you need:
 ```powershell
 alz-assessor render estate.assessment.json --format html --minimize --output report.html
 alz-assessor render estate.assessment.json --format markdown --output report.md
+alz-assessor render estate.assessment.json --format alz-doc --evidence estate.evidence.json --output alz-design.md
 alz-assessor render estate.assessment.json --format json --output report.json
 alz-assessor render estate.assessment.json --format csv --minimize --output tracker.csv
 alz-assessor render estate.assessment.json --format xlsx --minimize --output tracker.xlsx
+alz-assessor render estate.assessment.json --format checklist-xlsx --output alz-checklist.xlsx
+alz-assessor render estate.assessment.json --format checklist-json --output alz-checklist.json
 ```
 
-XLSX requires a new output file. SARIF and `pr-summary` are also available for
-advisory CI; the [example workflow](examples/advisory-pr-workflow.yml) does not
-grant repository or code-scanning permissions.
+XLSX and `checklist-xlsx` require a new output file. `alz-doc` synthesizes an
+eight-design-area ALZ design document with deterministic Mermaid diagrams when
+normalized `--evidence` is supplied. `checklist-xlsx` and `checklist-json`
+export in the `Azure/review-checklists` schema, and `review import-checklist`
+imports answered checklist rows back into validated LandingLens review files.
+Use `scanner wrap` to convert raw PSRule for Azure, SARIF (Checkov), or
+Defender for Cloud exports into validated `scanner-export` bundles. Use
+`assess --extended-rules` for additional deterministic configuration predicates,
+`assess --checklist <path>` for other `Azure/review-checklists` JSON catalogs,
+and `collect --query-profile extended` for the expanded allowlisted ARG Signal
+queries. SARIF and `pr-summary` are also available for advisory CI; the
+[example workflow](examples/advisory-pr-workflow.yml) does not grant repository
+or code-scanning permissions.
 
 ### Portable report canvas
 
@@ -209,10 +222,11 @@ only for demonstration inputs.
 
 In the GitHub Copilot App, open the repository's **LandingLens ALZ Workspace**
 canvas and ask Copilot to load a saved assessment by path. The canvas can
-filter findings and select a control. Its `stage_decision` action creates a
-**draft, not saved or approved**; use the review workspace or file-based
-workflow to validate and persist actual decisions. Opening the canvas without
-loading an assessment does not populate it.
+filter findings, select a control, inspect collected facts and signals via
+`get_control_context`, stage drafts with `stage_decision`, and export validated
+review files via `export_decisions` (ready for `assess --manual` or
+`--exceptions`). Opening the canvas without loading an assessment does not
+populate it.
 
 ## Privacy and troubleshooting
 

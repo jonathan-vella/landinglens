@@ -139,7 +139,16 @@ def render(
     minimize: bool = False,
     *,
     sarif_base: Path | None = None,
+    evidence: dict[str, Any] | None = None,
 ) -> str:
+    if format == "alz-doc":
+        from .design_doc import render_alz_design_doc
+
+        return render_alz_design_doc(assessment, minimize=minimize, evidence=evidence)
+    if format == "checklist-json":
+        from .checklist_export import checklist_json_export
+
+        return checklist_json_export(assessment, minimize=minimize)
     model = report_model(assessment, minimize)
     if format == "csv":
         from .tracker_exports import csv_tracker
@@ -277,3 +286,9 @@ def render_xlsx(assessment: dict[str, Any], minimize: bool = False) -> bytes:
     from .tracker_exports import xlsx_tracker
 
     return xlsx_tracker(report_model(assessment, minimize))
+
+
+def render_checklist_xlsx(assessment: dict[str, Any], minimize: bool = False) -> bytes:
+    from .checklist_export import checklist_xlsx_bytes
+
+    return checklist_xlsx_bytes(assessment, minimize=minimize)

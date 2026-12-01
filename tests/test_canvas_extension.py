@@ -10,7 +10,9 @@ from typing import Any
 
 from alz_assessor.arm import arm_source
 from alz_assessor.catalog import load_catalog
+from alz_assessor.contracts import validate as validate_contract
 from alz_assessor.engine import assess
+from alz_assessor.reviews import validate_reviews
 
 ROOT = Path(__file__).parents[1]
 EXTENSION_DIR = ROOT / ".github" / "extensions" / "landinglens-canvas"
@@ -266,8 +268,80 @@ const staged = await actions.stage_decision.handler({
     rationale: "Verified in architecture review board.",
     evidence: "https://learn.microsoft.com/azure/cloud-adoption-framework",
     valid_from: "2026-11-01T00:00:00Z",
-    valid_until: "2026-12-01T00:00:00Z",
+    valid_until: "2027-01-01T00:00:00Z",
   },
+});
+
+// 8b. Retrieve rich control context for selected control and an automated failing control
+const selectedContext = await actions.get_control_context.handler({
+  instanceId: "panel-1",
+  input: {},
+});
+
+await expectCanvasError(
+  () =>
+    actions.get_control_context.handler({
+      instanceId: "panel-1",
+      input: { control: "NON_EXISTENT_CONTROL" },
+    }),
+  "control_not_found"
+);
+
+// 8c. Test export_decisions path safety (traversal + outside workspace)
+await expectCanvasError(
+  () =>
+    actions.export_decisions.handler({
+      instanceId: "panel-1",
+      input: { kind: "manual", output_path: "../escaped-manual.json" },
+    }),
+  "invalid_path"
+);
+
+await expectCanvasError(
+  () =>
+    actions.export_decisions.handler({
+      instanceId: "panel-1",
+      input: { kind: "manual", output_path: outsidePath },
+    }),
+  "invalid_path"
+);
+
+// Export manual review to explicit workspace path
+const manualExportPath = path.join(workspaceDir, "exported-manual-review.json");
+const exportedManual = await actions.export_decisions.handler({
+  instanceId: "panel-1",
+  input: { kind: "manual", output_path: manualExportPath },
+});
+
+// Refuses to overwrite existing file without overwrite: true
+await expectCanvasError(
+  () =>
+    actions.export_decisions.handler({
+      instanceId: "panel-1",
+      input: { kind: "manual", output_path: manualExportPath },
+    }),
+  "file_exists"
+);
+
+// Stage an exception decision on a different control and export using 'exception-review' alias
+const stagedException = await actions.stage_decision.handler({
+  instanceId: "panel-1",
+  input: {
+    control_id: "A01.01",
+    kind: "exceptions",
+    decision: "accepted",
+    reviewer: "bob@example.com",
+    rationale: "Temporary multi-tenant exception approved for M&A transition.",
+    evidence: "https://learn.microsoft.com/azure/cloud-adoption-framework/ready/landing-zone",
+    valid_from: "2026-11-01T00:00:00Z",
+    valid_until: "2027-01-01T00:00:00Z",
+  },
+});
+
+const exceptionExportPath = path.join(workspaceDir, "exported-exception-review.json");
+const exportedException = await actions.export_decisions.handler({
+  instanceId: "panel-1",
+  input: { kind: "exception-review", output_path: exceptionExportPath },
 });
 
 // 9. Verify POST /stage rejects invalid Origin and accepts matching Origin
@@ -282,6 +356,15 @@ const badOriginPost = await httpRequest(`${baseOrigin}/${token}/stage`, {
 
 const stateRes = await httpRequest(`${baseOrigin}/${token}/state`);
 const stateJson = JSON.parse(stateRes.body);
+
+// Also fetch rich control context for a failing automated control to verify collected_facts
+const failingRow = stateJson.rows.find((r) => r.outcome === "fail");
+const failingContext = failingRow
+  ? await actions.get_control_context.handler({
+      instanceId: "panel-1",
+      input: { control: failingRow.control_id },
+    })
+  : null;
 
 // 10. Rehydrate on a second instanceId using the same assessmentPath
 const reopened = await canvas.open({
@@ -317,6 +400,10 @@ process.stdout.write(
     filterReset,
     selected,
     staged,
+    selectedContext,
+    failingContext,
+    exportedManual,
+    exportedException,
     sseEventCount: sseEvents.length,
     stateRowSample: stateJson.rows[0],
     reopenedDraftExists: Boolean(reopenedState.drafts && reopenedState.drafts[selected.control_id]),
@@ -376,9 +463,10 @@ class CanvasExtensionTests(unittest.TestCase):
             )
             assessment = assess(evidence, self.catalog)
             # Inject an HTTP (non-HTTPS) reference on one result to verify HTTPS-only sanitization
-            assessment["results"][0]["references"].append(
-                {"guidance": "http://insecure.example.com/guide"}
-            )
+            assessment["results"][0]["references"] = [
+                *assessment["results"][0]["references"],
+                {"guidance": "http://insecure.example.com/guide"},
+            ]
 
             assessment_file = workspace_root / "assessment.json"
             assessment_file.write_text(json.dumps(assessment), encoding="utf-8")
@@ -413,7 +501,14 @@ class CanvasExtensionTests(unittest.TestCase):
             self.assertEqual(result["displayName"], "LandingLens ALZ Workspace")
             self.assertEqual(
                 result["actionNames"],
-                ["load_assessment", "filter_findings", "select_control", "stage_decision"],
+                [
+                    "load_assessment",
+                    "filter_findings",
+                    "select_control",
+                    "stage_decision",
+                    "get_control_context",
+                    "export_decisions",
+                ],
             )
             self.assertEqual(result["tokenLength"], 48)
             self.assertEqual(result["noTokenStatus"], 403)
@@ -466,6 +561,56 @@ class CanvasExtensionTests(unittest.TestCase):
             self.assertFalse(staged["committed"])
             self.assertEqual(staged["draft"]["status"], "draft_not_saved_or_approved")
             self.assertEqual(staged["draft"]["control_id"], selected["control_id"])
+
+            # Verify get_control_context returns rich context, guidance, signals, and current draft
+            selected_ctx = result["selectedContext"]
+            self.assertEqual(selected_ctx["control_id"], selected["control_id"])
+            self.assertEqual(selected_ctx["upstream_id"], "D01.01")
+            self.assertEqual(len(selected_ctx["control_sha256"]), 64)
+            self.assertIn("rationale", selected_ctx["guidance"])
+            self.assertIn("evidence_requirements", selected_ctx["guidance"])
+            self.assertIn("references", selected_ctx["guidance"])
+            self.assertIn("signals", selected_ctx)
+            self.assertIsNotNone(selected_ctx["current_draft"])
+            self.assertEqual(selected_ctx["current_draft"]["decision"], "pass")
+
+            failing_ctx = result["failingContext"]
+            self.assertIsNotNone(failing_ctx)
+            self.assertGreaterEqual(len(failing_ctx["collected_facts"]), 1)
+            self.assertGreaterEqual(len(failing_ctx["evidence_links"]), 1)
+
+            # Verify export_decisions produces schema-valid manual and exceptions review files
+            scope = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/rg1"
+            exported_manual = result["exportedManual"]
+            self.assertTrue(exported_manual["exported"])
+            self.assertEqual(exported_manual["kind"], "manual")
+            self.assertEqual(exported_manual["schema_version"], "1.1")
+            self.assertEqual(exported_manual["entry_count"], 1)
+            self.assertTrue(exported_manual["validation"]["valid"])
+            self.assertTrue(exported_manual["validation"]["cli_available"])
+            self.assertTrue(exported_manual["validation"]["ready_to_apply"])
+
+            manual_file = Path(exported_manual["output_path"])
+            self.assertTrue(manual_file.is_file())
+            manual_doc = json.loads(manual_file.read_text(encoding="utf-8"))
+            validate_contract(manual_doc, "manual")
+            manual_validation = validate_reviews(manual_doc, self.catalog, scope)
+            self.assertTrue(manual_validation["ready_to_apply"])
+
+            exported_exception = result["exportedException"]
+            self.assertTrue(exported_exception["exported"])
+            self.assertEqual(exported_exception["kind"], "exceptions")
+            self.assertEqual(exported_exception["schema_version"], "1.1")
+            self.assertEqual(exported_exception["entry_count"], 1)
+            self.assertTrue(exported_exception["validation"]["valid"])
+            self.assertTrue(exported_exception["validation"]["ready_to_apply"])
+
+            exception_file = Path(exported_exception["output_path"])
+            self.assertTrue(exception_file.is_file())
+            exception_doc = json.loads(exception_file.read_text(encoding="utf-8"))
+            validate_contract(exception_doc, "exceptions")
+            exception_validation = validate_reviews(exception_doc, self.catalog, scope)
+            self.assertTrue(exception_validation["ready_to_apply"])
 
             # Verify minimized row projection strips arm_id and evidence_links and non-https URLs
             sample_row = result["stateRowSample"]

@@ -27,10 +27,19 @@ WARNING = (
 )
 
 
-def load_allowlist() -> dict[str, Any]:
+ALLOWLIST_PROFILES = {
+    "baseline": ("query-allowlist.json", "query-allowlist-binding.json"),
+    "extended": ("query-allowlist-extended.json", "query-allowlist-extended-binding.json"),
+}
+
+
+def load_allowlist(profile: str = "baseline") -> dict[str, Any]:
+    if profile not in ALLOWLIST_PROFILES:
+        raise InputError(f"Unsupported query allowlist profile: {profile}")
+    data_name, binding_name = ALLOWLIST_PROFILES[profile]
     root = files("alz_assessor").joinpath("data")
-    data = json.loads(root.joinpath("query-allowlist.json").read_text("utf-8"))
-    binding = json.loads(root.joinpath("query-allowlist-binding.json").read_text("utf-8"))
+    data = json.loads(root.joinpath(data_name).read_text("utf-8"))
+    binding = json.loads(root.joinpath(binding_name).read_text("utf-8"))
     if binding.get("sha256") != digest(data) or data.get("schema_version") != "1.0":
         raise InputError("Packaged query allowlist binding/version mismatch")
     if len(data.get("queries", [])) != 49:
@@ -42,27 +51,37 @@ def load_allowlist() -> dict[str, Any]:
     return data
 
 
-def selected_query(guid: str, query: str | None = None) -> dict[str, Any]:
+def selected_query(
+    guid: str, query: str | None = None, *, profile: str = "baseline"
+) -> dict[str, Any]:
     matches = [
-        entry for entry in load_allowlist()["queries"] if entry["guid"] == guid and entry["allowed"]
+        entry
+        for entry in load_allowlist(profile)["queries"]
+        if entry["guid"] == guid and entry["allowed"]
     ]
     if len(matches) != 1 or (query is not None and query != matches[0]["query"]):
         raise InputError("Query is not exact-hash allowlisted; no transport request is permitted")
     return matches[0]
 
 
-def approved_text(query: Any) -> bool:
+def approved_text(query: Any, *, profile: str = "baseline") -> bool:
     return isinstance(query, str) and any(
-        entry["allowed"] and entry["query"] == query for entry in load_allowlist()["queries"]
+        entry["allowed"] and entry["query"] == query for entry in load_allowlist(profile)["queries"]
     )
 
 
 def execute_query(
-    transport: Any, guid: str, subscriptions: list[str], *, at: str | None = None, sleep: Any = None
+    transport: Any,
+    guid: str,
+    subscriptions: list[str],
+    *,
+    at: str | None = None,
+    sleep: Any = None,
+    profile: str = "baseline",
 ) -> dict[str, Any]:
     from .azure import ARG_URL, Collector
 
-    entry = selected_query(guid)
+    entry = selected_query(guid, profile=profile)
     if not isinstance(subscriptions, list) or not subscriptions or len(subscriptions) > 100:
         raise InputError("Query Signals require 1-100 explicit subscription scopes")
     scopes = []
@@ -180,7 +199,9 @@ def execute_query(
     )
 
 
-def validate_query_evidence(data: Any, *, minimized: bool = False) -> None:
+def validate_query_evidence(
+    data: Any, *, minimized: bool = False, profile: str = "extended"
+) -> None:
     if (
         not isinstance(data, dict)
         or set(data)
@@ -197,7 +218,7 @@ def validate_query_evidence(data: Any, *, minimized: bool = False) -> None:
         or data.get("warning") != WARNING
     ):
         raise InputError("Unexpected normalised query evidence fields")
-    entry = selected_query(require(data, "guid", str))
+    entry = selected_query(require(data, "guid", str), profile=profile)
     if data["query_sha256"] != entry["query_sha256"]:
         raise InputError("Saved query evidence hash differs from allowlist")
     hashes({"query": data["query_sha256"]})

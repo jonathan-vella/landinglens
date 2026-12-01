@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -9,10 +10,14 @@ const MAX_ASSESSMENT_BYTES = 8_000_000;
 const ALLOWED_SCHEMA_VERSIONS = new Set(["1.0", "1.1", "1.2"]);
 const MANUAL_DECISIONS = new Set(["pass", "fail", "not_applicable"]);
 const EXCEPTION_DECISIONS = new Set(["accepted", "rejected"]);
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const ARM_SCOPE_RE =
+  /^\/(?:subscriptions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:\/resourcegroups\/[^/?#\\]+)?|providers\/microsoft\.management\/managementgroups\/[^/?#\\]+)$/i;
 
 const servers = new Map();
 const instanceArtifacts = new Map();
 const memoryArtifacts = new Map();
+const rawAssessments = new Map();
 
 let activeSession = null;
 
@@ -52,6 +57,8 @@ export function createEmptyState(artifactId = "default", title = "LandingLens AL
     artifactId,
     title,
     loaded: false,
+    sourceAssessmentPath: null,
+    scopes: [],
     catalogVersion: null,
     generatedAt: null,
     schemaVersion: null,
@@ -187,6 +194,162 @@ export function resolveSafeAssessmentPath(rawPath, sessionOverride) {
   }
 
   return realCandidate;
+}
+
+function getAllowedRealRoots(sessionOverride) {
+  const target = sessionOverride ?? activeSession;
+  const allowedRoots = [process.cwd()];
+  if (target && typeof target.workspacePath === "string" && target.workspacePath.trim()) {
+    allowedRoots.push(target.workspacePath.trim());
+  }
+  const realRoots = [];
+  for (const root of allowedRoots) {
+    try {
+      realRoots.push(fs.realpathSync(root));
+    } catch {
+      // Ignore non-existent optional roots.
+    }
+  }
+  if (realRoots.length === 0) {
+    throw new CanvasError("invalid_path", "No valid workspace root is available.");
+  }
+  return realRoots;
+}
+
+export function resolveSafeOutputPath(rawPath, { overwrite = false } = {}, sessionOverride) {
+  if (typeof rawPath !== "string" || rawPath.trim().length === 0 || rawPath.includes("\0")) {
+    throw new CanvasError("invalid_path", "Output path must be a non-empty string.");
+  }
+  const normalizedSegments = rawPath.replace(/\\/g, "/").split("/");
+  if (normalizedSegments.includes("..")) {
+    throw new CanvasError("invalid_path", "Path traversal ('..') is not permitted.");
+  }
+
+  const realRoots = getAllowedRealRoots(sessionOverride);
+  const target = sessionOverride ?? activeSession;
+  const preferredRoot =
+    target && typeof target.workspacePath === "string" && target.workspacePath.trim()
+      ? (() => {
+          try {
+            return fs.realpathSync(target.workspacePath.trim());
+          } catch {
+            return realRoots[0];
+          }
+        })()
+      : realRoots[0];
+
+  const candidate = path.isAbsolute(rawPath)
+    ? path.normalize(rawPath)
+    : path.resolve(preferredRoot, rawPath);
+
+  let existingAncestor = candidate;
+  while (!fs.existsSync(existingAncestor)) {
+    const parent = path.dirname(existingAncestor);
+    if (parent === existingAncestor) {
+      throw new CanvasError("invalid_path", "Output path has no resolvable ancestor directory.");
+    }
+    existingAncestor = parent;
+  }
+
+  let ancestorLstat;
+  try {
+    ancestorLstat = fs.lstatSync(existingAncestor);
+  } catch {
+    throw new CanvasError("invalid_path", "Unable to inspect output path ancestor.");
+  }
+  if (ancestorLstat.isSymbolicLink()) {
+    throw new CanvasError("invalid_path", "Symbolic links are not permitted for output paths.");
+  }
+
+  let realAncestor;
+  try {
+    realAncestor = fs.realpathSync(existingAncestor);
+  } catch {
+    throw new CanvasError("invalid_path", "Unable to resolve output path realpath.");
+  }
+  if (!realRoots.some((root) => isSubpath(root, realAncestor))) {
+    throw new CanvasError(
+      "invalid_path",
+      "Output path must reside strictly within the repository or session workspace."
+    );
+  }
+
+  const relativeTail = path.relative(existingAncestor, candidate);
+  const resolvedCandidate = relativeTail ? path.join(realAncestor, relativeTail) : realAncestor;
+  if (!realRoots.some((root) => isSubpath(root, resolvedCandidate))) {
+    throw new CanvasError(
+      "invalid_path",
+      "Output path must reside strictly within the repository or session workspace."
+    );
+  }
+
+  if (fs.existsSync(resolvedCandidate)) {
+    const targetLstat = fs.lstatSync(resolvedCandidate);
+    if (targetLstat.isSymbolicLink()) {
+      throw new CanvasError("invalid_path", "Symbolic links are not permitted for output files.");
+    }
+    if (!targetLstat.isFile()) {
+      throw new CanvasError("invalid_path", "Output path must point to a file, not a directory.");
+    }
+    if (!overwrite) {
+      throw new CanvasError(
+        "file_exists",
+        `Refusing to overwrite existing file '${resolvedCandidate}' without overwrite: true.`
+      );
+    }
+  }
+
+  return resolvedCandidate;
+}
+
+export function normalizeScopeId(rawScope) {
+  if (typeof rawScope !== "string" || !rawScope.trim()) {
+    return null;
+  }
+  const trimmed = rawScope.trim();
+  if (trimmed.includes("..") || /[?#\\%\0]/.test(trimmed)) {
+    return null;
+  }
+  if (!ARM_SCOPE_RE.test(trimmed)) {
+    return null;
+  }
+  return trimmed.toLowerCase();
+}
+
+function extractAssessmentScopes(doc) {
+  if (!doc || !Array.isArray(doc.evidence)) {
+    return [];
+  }
+  const scopes = [];
+  const seen = new Set();
+  for (const bundle of doc.evidence) {
+    const candidate = normalizeScopeId(bundle?.scope);
+    if (candidate && !seen.has(candidate)) {
+      seen.add(candidate);
+      scopes.push(candidate);
+    }
+  }
+  return scopes;
+}
+
+function getRawAssessment(state, sessionOverride) {
+  if (!state) {
+    return null;
+  }
+  if (rawAssessments.has(state.artifactId)) {
+    return rawAssessments.get(state.artifactId);
+  }
+  if (typeof state.sourceAssessmentPath === "string" && state.sourceAssessmentPath.trim()) {
+    try {
+      const safePath = resolveSafeAssessmentPath(state.sourceAssessmentPath, sessionOverride);
+      const parsed = JSON.parse(fs.readFileSync(safePath, "utf8"));
+      rawAssessments.set(state.artifactId, parsed);
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 function pseudonymizeLogicalId(logicalId) {
@@ -443,10 +606,12 @@ export async function handleLoadAssessment(ctx, sessionOverride) {
   }
 
   const projected = projectMinimizedAssessment(parsed);
+  const scopes = extractAssessmentScopes(parsed);
   const instanceId = ctx?.instanceId || "default";
   const previousState = getInstanceState(instanceId, sessionOverride);
   const artifactId = deriveArtifactId(realCandidate);
 
+  rawAssessments.set(artifactId, parsed);
   instanceArtifacts.set(instanceId, artifactId);
   const existingArtifactState = loadDurableState(artifactId, sessionOverride);
 
@@ -460,6 +625,8 @@ export async function handleLoadAssessment(ctx, sessionOverride) {
     ...createEmptyState(artifactId, previousState.title),
     ...projected,
     artifactId,
+    sourceAssessmentPath: realCandidate,
+    scopes,
     loaded: true,
     filters: existingArtifactState.filters || previousState.filters,
     selectedControlId:
@@ -669,6 +836,371 @@ export async function handleStageDecision(ctx, sessionOverride) {
     status: "draft_not_saved_or_approved",
     committed: false,
     draft,
+  };
+}
+
+function projectRichModeBody(body) {
+  if (!body || typeof body !== "object") {
+    return null;
+  }
+  return {
+    outcome: typeof body.outcome === "string" ? body.outcome : "unknown",
+    reason: typeof body.reason === "string" ? body.reason : "unknown",
+    fact: body.fact ?? null,
+    evidence_links: Array.isArray(body.evidence_links) ? body.evidence_links : [],
+    freshness: typeof body.freshness === "string" ? body.freshness : "unknown",
+    method: typeof body.method === "string" ? body.method : null,
+    confidence: typeof body.confidence === "string" ? body.confidence : null,
+    evidence_tier: typeof body.evidence_tier === "string" ? body.evidence_tier : null,
+    exception_disposition:
+      typeof body.exception_disposition === "string" ? body.exception_disposition : null,
+    disposition_validity:
+      body.disposition_validity && typeof body.disposition_validity === "object"
+        ? body.disposition_validity
+        : null,
+    reviews: Array.isArray(body.reviews) ? body.reviews : [],
+  };
+}
+
+export async function handleGetControlContext(ctx, sessionOverride) {
+  const instanceId = ctx?.instanceId || "default";
+  const state = getInstanceState(instanceId, sessionOverride);
+  if (!state.loaded || !Array.isArray(state.rows) || state.rows.length === 0) {
+    throw new CanvasError(
+      "assessment_not_loaded",
+      "Load an assessment before requesting control context."
+    );
+  }
+
+  const requested =
+    typeof ctx?.input?.control === "string" && ctx.input.control.trim()
+      ? ctx.input.control.trim()
+      : state.selectedControlId;
+  if (!requested) {
+    throw new CanvasError(
+      "control_not_found",
+      "No control was specified and no control is currently selected."
+    );
+  }
+
+  const needle = String(requested).toLowerCase();
+  const match = state.rows.find(
+    (row) =>
+      String(row.control_id || "").toLowerCase() === needle ||
+      String(row.upstream_id || "").toLowerCase() === needle
+  );
+  if (!match) {
+    throw new CanvasError(
+      "control_not_found",
+      `Control '${requested}' was not found in the loaded assessment.`
+    );
+  }
+
+  const rawDoc = getRawAssessment(state, sessionOverride);
+  const rawResults =
+    rawDoc && Array.isArray(rawDoc.results)
+      ? rawDoc.results.filter((r) => r && r.control_id === match.control_id)
+      : [];
+
+  let controlSha256 = null;
+  const findings = [];
+  const collectedFacts = [];
+  const evidenceLinks = [];
+  const seenLinks = new Set();
+
+  for (const raw of rawResults) {
+    if (!controlSha256 && typeof raw.control_sha256 === "string" && SHA256_RE.test(raw.control_sha256)) {
+      controlSha256 = raw.control_sha256;
+    }
+    const planned = projectRichModeBody(raw.planned);
+    const observed = projectRichModeBody(raw.observed);
+    findings.push({
+      logical_id: raw.logical_id ?? null,
+      arm_id: raw.arm_id ?? null,
+      comparison: raw.comparison ?? null,
+      comparison_reason: raw.comparison_reason ?? null,
+      planned,
+      observed,
+    });
+
+    for (const [modeName, body] of [
+      ["planned", planned],
+      ["observed", observed],
+    ]) {
+      if (!body) continue;
+      if (body.fact !== null && body.fact !== undefined) {
+        collectedFacts.push({
+          mode: modeName,
+          logical_id: raw.logical_id ?? null,
+          arm_id: raw.arm_id ?? null,
+          fact: body.fact,
+        });
+      }
+      for (const link of body.evidence_links) {
+        const key = typeof link === "string" ? link : JSON.stringify(link);
+        if (!seenLinks.has(key)) {
+          seenLinks.add(key);
+          evidenceLinks.push(link);
+        }
+      }
+    }
+  }
+
+  const signals = {
+    query_signals:
+      rawDoc?.query_signals &&
+      typeof rawDoc.query_signals.guid === "string" &&
+      `ALZ-${rawDoc.query_signals.guid}` === match.control_id
+        ? rawDoc.query_signals
+        : null,
+    scanner_signals: [],
+    policy_signals: [],
+  };
+  if (rawDoc?.scanner_signals && Array.isArray(rawDoc.scanner_signals.records)) {
+    signals.scanner_signals.push(
+      ...rawDoc.scanner_signals.records.filter((r) => r && r.control_id === match.control_id)
+    );
+  }
+  if (Array.isArray(rawDoc?.scanner_signal_runs)) {
+    for (const run of rawDoc.scanner_signal_runs) {
+      if (run && Array.isArray(run.records)) {
+        signals.scanner_signals.push(
+          ...run.records.filter((r) => r && r.control_id === match.control_id)
+        );
+      }
+    }
+  }
+  if (rawDoc?.policy_signals && Array.isArray(rawDoc.policy_signals.records)) {
+    signals.policy_signals.push(
+      ...rawDoc.policy_signals.records.filter((r) => r && r.control_id === match.control_id)
+    );
+  }
+
+  return {
+    control_id: match.control_id,
+    upstream_id: match.upstream_id,
+    control_sha256: controlSha256,
+    recommendation: match.recommendation,
+    design_area: match.design_area,
+    severity: match.severity,
+    automation: match.automation,
+    outcome: match.outcome,
+    tier: match.tier,
+    scopes: Array.isArray(state.scopes) ? state.scopes : [],
+    guidance: {
+      rationale: match.rationale,
+      evidence_requirements: match.evidence_requirements,
+      references: match.references,
+    },
+    collected_facts: collectedFacts,
+    evidence_links: evidenceLinks,
+    signals,
+    findings,
+    current_draft: (state.drafts && state.drafts[match.control_id]) || null,
+  };
+}
+
+function normalizeReviewKind(rawKind) {
+  if (rawKind === "manual" || rawKind === "manual-review") {
+    return "manual";
+  }
+  if (rawKind === "exceptions" || rawKind === "exception-review") {
+    return "exceptions";
+  }
+  throw new CanvasError(
+    "invalid_export",
+    "kind must be 'manual', 'exceptions', 'manual-review', or 'exception-review'."
+  );
+}
+
+function runAlzAssessorReviewValidate(outputPath, scope) {
+  const venvBinary =
+    process.platform === "win32"
+      ? path.join(process.cwd(), ".venv", "Scripts", "alz-assessor.exe")
+      : path.join(process.cwd(), ".venv", "bin", "alz-assessor");
+  const candidates = [];
+  if (fs.existsSync(venvBinary)) {
+    candidates.push(venvBinary);
+  }
+  candidates.push("alz-assessor");
+
+  for (const bin of candidates) {
+    try {
+      const stdout = execFileSync(bin, ["review", "validate", outputPath, "--scope", scope], {
+        encoding: "utf8",
+        timeout: 15_000,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const parsed = JSON.parse(stdout);
+      return {
+        method: "alz-assessor review validate",
+        cli_available: true,
+        valid: true,
+        ready_to_apply: Boolean(parsed.ready_to_apply),
+        records: Array.isArray(parsed.records) ? parsed.records : [],
+        warning: typeof parsed.warning === "string" ? parsed.warning : null,
+      };
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        continue;
+      }
+      const stderr = typeof err?.stderr === "string" ? err.stderr.trim() : "";
+      const stdout = typeof err?.stdout === "string" ? err.stdout.trim() : "";
+      return {
+        method: "alz-assessor review validate",
+        cli_available: true,
+        valid: false,
+        ready_to_apply: false,
+        error: stderr || stdout || (err instanceof Error ? err.message : "Validation failed"),
+      };
+    }
+  }
+
+  return {
+    method: "schema_check_only",
+    cli_available: false,
+    valid: true,
+    ready_to_apply: null,
+    warning: "alz-assessor CLI not found; validated via strict schema construction.",
+  };
+}
+
+export async function handleExportDecisions(ctx, sessionOverride) {
+  const instanceId = ctx?.instanceId || "default";
+  const state = getInstanceState(instanceId, sessionOverride);
+  const input = ctx?.input || {};
+
+  const canonicalKind = normalizeReviewKind(input.kind);
+  const rawDoc = getRawAssessment(state, sessionOverride);
+
+  let resolvedScope = null;
+  if (typeof input.scope === "string" && input.scope.trim()) {
+    resolvedScope = normalizeScopeId(input.scope);
+    if (!resolvedScope) {
+      throw new CanvasError(
+        "invalid_export",
+        "scope must be a valid ARM subscription, resource group, or management group scope ID."
+      );
+    }
+  } else {
+    const candidateScopes =
+      Array.isArray(state.scopes) && state.scopes.length > 0
+        ? state.scopes
+        : extractAssessmentScopes(rawDoc);
+    resolvedScope = candidateScopes[0] || null;
+  }
+
+  if (!resolvedScope) {
+    throw new CanvasError(
+      "invalid_export",
+      "A valid ARM scope is required to export review decisions (not found in assessment evidence)."
+    );
+  }
+
+  const allDrafts = Object.values(state.drafts || {}).filter(
+    (d) => d && typeof d === "object" && d.kind === canonicalKind
+  );
+
+  let selectedDrafts = allDrafts;
+  if (Array.isArray(input.control_ids) && input.control_ids.length > 0) {
+    const filterSet = new Set(input.control_ids.map((id) => String(id).trim().toLowerCase()));
+    const rowByControlId = new Map((state.rows || []).map((r) => [r.control_id, r]));
+    selectedDrafts = allDrafts.filter((d) => {
+      const row = rowByControlId.get(d.control_id);
+      return (
+        filterSet.has(String(d.control_id || "").toLowerCase()) ||
+        (row && filterSet.has(String(row.upstream_id || "").toLowerCase()))
+      );
+    });
+  }
+
+  if (selectedDrafts.length === 0) {
+    throw new CanvasError(
+      "no_drafts",
+      `No staged '${canonicalKind}' drafts available to export.`
+    );
+  }
+
+  const controlShaById = new Map();
+  if (rawDoc && Array.isArray(rawDoc.results)) {
+    for (const r of rawDoc.results) {
+      if (
+        r &&
+        typeof r.control_id === "string" &&
+        typeof r.control_sha256 === "string" &&
+        SHA256_RE.test(r.control_sha256) &&
+        !controlShaById.has(r.control_id)
+      ) {
+        controlShaById.set(r.control_id, r.control_sha256);
+      }
+    }
+  }
+
+  const allHaveBinding = selectedDrafts.every((d) => controlShaById.has(d.control_id));
+  const schemaVersion = allHaveBinding ? "1.1" : "1.0";
+
+  const entries = selectedDrafts
+    .slice()
+    .sort((a, b) => String(a.control_id).localeCompare(String(b.control_id)))
+    .map((draft) => {
+      const validated = validateStageDecisionInput(draft, []);
+      const entry = {
+        control_id: validated.control_id,
+        ...(schemaVersion === "1.1" ? { control_sha256: controlShaById.get(validated.control_id) } : {}),
+        scope: resolvedScope,
+        reviewer: validated.reviewer,
+        evidence: validated.evidence,
+        rationale: validated.rationale,
+        valid_from: validated.valid_from,
+        valid_until: validated.valid_until,
+        ...(canonicalKind === "manual"
+          ? { outcome: validated.decision }
+          : { disposition: validated.decision }),
+      };
+      return entry;
+    });
+
+  const reviewDoc = {
+    schema_version: schemaVersion,
+    kind: canonicalKind,
+    entries,
+  };
+
+  let rawOutputPath = input.output_path;
+  if (typeof rawOutputPath !== "string" || !rawOutputPath.trim()) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const suffix = crypto.randomBytes(3).toString("hex");
+    rawOutputPath = `landinglens-${canonicalKind}-${stamp}-${suffix}.json`;
+  }
+
+  const safeOutputPath = resolveSafeOutputPath(
+    rawOutputPath,
+    { overwrite: Boolean(input.overwrite) },
+    sessionOverride
+  );
+  fs.mkdirSync(path.dirname(safeOutputPath), { recursive: true });
+  fs.writeFileSync(safeOutputPath, `${JSON.stringify(reviewDoc, null, 2)}\n`, "utf8");
+
+  const validation = runAlzAssessorReviewValidate(safeOutputPath, resolvedScope);
+  logInfo(
+    `Exported ${entries.length} ${canonicalKind} review decision(s) to ${safeOutputPath}`,
+    sessionOverride
+  );
+
+  return {
+    exported: true,
+    kind: canonicalKind,
+    schema_version: schemaVersion,
+    scope: resolvedScope,
+    output_path: safeOutputPath,
+    entry_count: entries.length,
+    control_ids: entries.map((e) => e.control_id),
+    validation,
+    cli_hint:
+      canonicalKind === "manual"
+        ? `alz-assessor assess ... --manual "${safeOutputPath}"`
+        : `alz-assessor assess ... --exceptions "${safeOutputPath}"`,
   };
 }
 
@@ -1386,6 +1918,43 @@ export const canvasDeclaration = createCanvas({
         additionalProperties: false,
       },
       handler: async (ctx) => handleStageDecision(ctx),
+    },
+    {
+      name: "get_control_context",
+      description:
+        "Retrieve rich context for the selected (or specified) ALZ control, including collected facts, evidence links, signals, guidance, references, and any staged draft.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          control: { type: "string", minLength: 1 },
+        },
+        additionalProperties: false,
+      },
+      handler: async (ctx) => handleGetControlContext(ctx),
+    },
+    {
+      name: "export_decisions",
+      description:
+        "Export staged manual or exception draft decisions into a schema-valid LandingLens review JSON file inside the workspace and validate it with alz-assessor review validate.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          kind: {
+            type: "string",
+            enum: ["manual", "exceptions", "manual-review", "exception-review"],
+          },
+          output_path: { type: "string", minLength: 1 },
+          scope: { type: "string", minLength: 1 },
+          control_ids: {
+            type: "array",
+            items: { type: "string", minLength: 1 },
+          },
+          overwrite: { type: "boolean" },
+        },
+        required: ["kind"],
+        additionalProperties: false,
+      },
+      handler: async (ctx) => handleExportDecisions(ctx),
     },
   ],
   open: async (ctx) => {
