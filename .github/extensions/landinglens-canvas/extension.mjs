@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -108,13 +107,6 @@ function redactSensitiveIdentifiers(value) {
     return out;
   }
   return value;
-}
-
-function isLocalCliExecAllowed() {
-  const raw = String(process.env.LANDINGLENS_ALLOW_LOCAL_CLI_EXEC || "")
-    .trim()
-    .toLowerCase();
-  return raw === "1" || raw === "true";
 }
 
 const servers = new Map();
@@ -1122,90 +1114,14 @@ function normalizeReviewKind(rawKind) {
 }
 
 function runAlzAssessorReviewValidate(outputPath, scope) {
-  const venvBinary =
-    process.platform === "win32"
-      ? path.join(process.cwd(), ".venv", "Scripts", "alz-assessor.exe")
-      : path.join(process.cwd(), ".venv", "bin", "alz-assessor");
-  if (!fs.existsSync(venvBinary)) {
-    return {
-      method: "schema_check_only",
-      cli_available: false,
-      valid: true,
-      ready_to_apply: null,
-      warning: "Workspace .venv alz-assessor CLI not found; validated via strict schema construction.",
-    };
-  }
-
-  let realBin;
-  try {
-    const workspaceRoot = fs.realpathSync(process.cwd());
-    realBin = fs.realpathSync(venvBinary);
-    if (!isSubpath(workspaceRoot, realBin)) {
-      return {
-        method: "schema_check_only",
-        cli_available: false,
-        valid: true,
-        ready_to_apply: null,
-        warning: "Workspace .venv alz-assessor CLI resolves outside workspace; skipped execution.",
-      };
-    }
-  } catch {
-    return {
-      method: "schema_check_only",
-      cli_available: false,
-      valid: true,
-      ready_to_apply: null,
-      warning: "Workspace .venv alz-assessor CLI could not be resolved; validated via strict schema construction.",
-    };
-  }
-
-  if (!isLocalCliExecAllowed()) {
-    return {
-      method: "schema_check_only",
-      cli_available: false,
-      valid: true,
-      ready_to_apply: null,
-      warning:
-        "Local alz-assessor CLI execution is disabled unless LANDINGLENS_ALLOW_LOCAL_CLI_EXEC=1 is set; validated via strict schema construction.",
-    };
-  }
-
-  try {
-    const stdout = execFileSync(realBin, ["review", "validate", outputPath, "--scope", scope], {
-      encoding: "utf8",
-      timeout: 15_000,
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const parsed = JSON.parse(stdout);
-    return {
-      method: "alz-assessor review validate",
-      cli_available: true,
-      valid: true,
-      ready_to_apply: Boolean(parsed.ready_to_apply),
-      records: Array.isArray(parsed.records) ? parsed.records : [],
-      warning: typeof parsed.warning === "string" ? parsed.warning : null,
-    };
-  } catch (err) {
-    if (err && err.code === "ENOENT") {
-      return {
-        method: "schema_check_only",
-        cli_available: false,
-        valid: true,
-        ready_to_apply: null,
-        warning: "Workspace .venv alz-assessor CLI not found; validated via strict schema construction.",
-      };
-    }
-    const stderr = typeof err?.stderr === "string" ? err.stderr.trim() : "";
-    const stdout = typeof err?.stdout === "string" ? err.stdout.trim() : "";
-    return {
-      method: "alz-assessor review validate",
-      cli_available: true,
-      valid: false,
-      ready_to_apply: false,
-      error: stderr || stdout || (err instanceof Error ? err.message : "Validation failed"),
-    };
-  }
+  return {
+    method: "schema_check_only",
+    cli_available: false,
+    valid: true,
+    ready_to_apply: null,
+    warning:
+      `Validated via strict schema construction (local CLI execution disabled). Run: alz-assessor review validate "${outputPath}" --scope "${scope}"`,
+  };
 }
 
 export async function handleExportDecisions(ctx, sessionOverride) {

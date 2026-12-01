@@ -269,6 +269,21 @@ class LiveCollectSmokeTests(unittest.TestCase):
         self.assertEqual(item["accessKeys"], "[REDACTED]")
         self.assertEqual(item["clientSecret"], "[REDACTED]")
         self.assertEqual(item["connectionString"], "[REDACTED]")
+        SMOKE._assert_safe_for_persistence(redacted, "payload")
+
+    def test_assert_safe_for_persistence_fails_closed_on_secret_like_values(self):
+        with self.assertRaises(InputError):
+            SMOKE._assert_safe_for_persistence(
+                {"notes": "DefaultEndpointsProtocol=https;AccountKey=abc123;EndpointSuffix=core"},
+                "evidence",
+            )
+        with self.assertRaises(InputError):
+            SMOKE._assert_safe_for_persistence(
+                {"header": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.payload"},
+                "evidence",
+            )
+        with self.assertRaises(InputError):
+            SMOKE._assert_safe_for_persistence({"accessToken": "not-redacted"}, "evidence")
 
     def test_invalid_subscription_and_unapproved_query_guid_rejected(self):
         for bad_sub in ("not-a-uuid", SUB + "/resourceGroups/rg-sneak", ""):

@@ -13,6 +13,7 @@ import argparse
 import io
 import json
 import os
+import re
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -132,6 +133,32 @@ def _redact_sensitive(value: Any) -> Any:
     return value
 
 
+_SENSITIVE_VALUE_PATTERNS = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", re.IGNORECASE),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE),
+    re.compile(r"\bAccountKey=[^;\s]+", re.IGNORECASE),
+    re.compile(r"\bSharedAccessSignature\b", re.IGNORECASE),
+    re.compile(r"[?&]sig=[A-Za-z0-9%+/=_-]{16,}", re.IGNORECASE),
+    re.compile(r"\b(client_secret|password|passwd|access_token)\s*=\s*[^\s;]{6,}", re.IGNORECASE),
+)
+
+
+def _assert_safe_for_persistence(value: Any, path: str = "$") -> None:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            child = f"{path}.{k}"
+            if isinstance(k, str) and _is_sensitive_key(k) and v != "[REDACTED]":
+                raise InputError(f"Refusing to persist unredacted sensitive key at {child}")
+            _assert_safe_for_persistence(v, child)
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _assert_safe_for_persistence(item, f"{path}[{idx}]")
+    elif isinstance(value, str):
+        for pattern in _SENSITIVE_VALUE_PATTERNS:
+            if pattern.search(value):
+                raise InputError(f"Refusing to persist secret-like value at {path}")
+
+
 def live_collect_smoke(
     *,
     subscription: str,
@@ -207,19 +234,27 @@ def live_collect_smoke(
         )
         query_runs.append((guid, query_evidence, query_assessment))
 
+    redacted_evidence = _redact_sensitive(evidence)
+    redacted_assessment = _redact_sensitive(assessment)
+    _assert_safe_for_persistence(redacted_evidence, "evidence")
+    _assert_safe_for_persistence(redacted_assessment, "assessment")
+    redacted_query_runs: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    for guid, q_evidence, q_assessment in query_runs:
+        redacted_q_evidence = _redact_sensitive(q_evidence)
+        redacted_q_assessment = _redact_sensitive(q_assessment)
+        _assert_safe_for_persistence(redacted_q_evidence, f"query[{guid}].evidence")
+        _assert_safe_for_persistence(redacted_q_assessment, f"query[{guid}].assessment")
+        redacted_query_runs.append((guid, redacted_q_evidence, redacted_q_assessment))
+
     output_dir.mkdir(parents=True, exist_ok=False)
     evidence_path = output_dir / "evidence.json"
     assessment_path = output_dir / "assessment.json"
-    redacted_evidence = _redact_sensitive(evidence)
-    redacted_assessment = _redact_sensitive(assessment)
     evidence_path.write_text(json.dumps(redacted_evidence, indent=2) + "\n", encoding="utf-8")
     assessment_path.write_text(json.dumps(redacted_assessment, indent=2) + "\n", encoding="utf-8")
 
     query_artifacts: list[dict[str, Any]] = []
     query_signal_count = len((redacted_assessment.get("query_signals") or {}).get("records", []))
-    for guid, q_evidence, q_assessment in query_runs:
-        redacted_q_evidence = _redact_sensitive(q_evidence)
-        redacted_q_assessment = _redact_sensitive(q_assessment)
+    for guid, redacted_q_evidence, redacted_q_assessment in redacted_query_runs:
         q_evidence_path = output_dir / f"query-{guid}-evidence.json"
         q_assessment_path = output_dir / f"query-{guid}-assessment.json"
         q_evidence_path.write_text(
