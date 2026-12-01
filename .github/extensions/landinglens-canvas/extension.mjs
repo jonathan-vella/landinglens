@@ -1141,7 +1141,9 @@ export async function handleGetControlContext(ctx, sessionOverride) {
     },
     collected_facts: neutralizeForToolOutput(collectedFacts),
     evidence_links: neutralizeForToolOutput(evidenceLinks),
-    signals: neutralizeForToolOutput(signals),
+    signals: neutralizeForToolOutput(
+      redactSensitiveSecrets(redactSensitiveIdentifiers(signals))
+    ),
     findings: neutralizeForToolOutput(findings),
     current_draft: neutralizeForToolOutput(
       (state.drafts && state.drafts[match.control_id]) || null
